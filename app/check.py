@@ -114,6 +114,36 @@ def check_pool(root: str | Path) -> dict:
             'need_fix': [l['name'] for l in libs if l['grade'] == '待整改']}
 
 
+def check_links(root: str | Path) -> list[dict]:
+    """扫描池内 Markdown 的相对链接与反引号里的库内 .md 路径，返回失效项。只读。"""
+    root = Path(root)
+    bad, seen = [], set()
+    libs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(('_', '.'))]
+    names = {p.name for p in root.rglob('*.md')}            # 全池文件名集合，用于区分「硬断链」与「仅写文件名」
+    for p in root.rglob('*.md'):
+        if any(x in SKIP for x in p.parts) or '编号映射与规范偏差' in p.name or '规范' in p.parts:
+            continue
+        lib = next((d for d in libs if p.is_relative_to(d)), None)
+        s = read_text(p)
+        cands = [(m.group(1).split('#')[0], 'link') for m in re.finditer(r'\]\(([^)\s]+)\)', s)]
+        cands += [(m.group(1), 'code') for m in re.finditer(r'`([^`\n]{6,90}?\.md)`', s)
+                  if re.match(r'^\d{2}[_-]', m.group(1)) and not any(x in m.group(1) for x in ('*', '<', '>', 'D:\\', '…'))
+                  and not re.search(r'[原旧]\s*$', s[max(0, m.start() - 3):m.start()])]   # 「原 xxx.md」是在说旧名，不算断链
+        for t, kind in cands:
+            if not t or t.startswith(('http://', 'https://', 'mailto:')):
+                continue
+            if (p.parent / t).exists() or (lib and (lib / t).exists()) or (root / t).exists():
+                continue
+            k = (str(p), t)
+            if k in seen:
+                continue
+            seen.add(k)
+            if kind == 'code' and Path(t).name in names:
+                kind = 'soft'      # 反引号里只写了文件名/相对库路径，文件在池里存在：不算硬断链
+            bad.append({'file': p.relative_to(root).as_posix(), 'target': t, 'kind': kind})
+    return bad
+
+
 def annotate_pool(pool: dict) -> dict:
     """把体检评级挂到 pool 的每个库上，前端只认 check 一个口径。"""
     r = check_pool(pool['root'])

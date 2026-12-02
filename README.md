@@ -1,90 +1,89 @@
 # AI 信息共享池工具 · pool.py
 
-把 `AI信息共享池` 渲染成一页可浏览、可检索、可体检、可打包、可云备份的工具。
-**零第三方依赖**：只要 Python 3.10+（标准库自带 sqlite3/FTS5）。
+把「AI 信息共享池」——一个按项目分库、结构化沉淀经验与资料的本地方案——变成**一个可以带走的工具**：
+指定池的位置 → 浏览器里看所有项目、进展、经历、沉淀 → 勾选项目打包带走 → 一键备份到 Cloudflare R2（S3 兼容）。
+
+**零第三方依赖**：Python 3.10+ 标准库（sqlite3 / FTS5）即可运行，不需要 `pip install`。
+A zero-dependency local web tool for a file-based, per-project knowledge pool: browse, search, lint, package, back up (S3/R2), and hand any project library to any AI with a per-library prompt.
+
+## 它解决什么问题
+
+一个人用多个 AI 做多个项目，每次换 AI、换电脑、换环境，之前的经验就散了。这个工具把「项目信息库」标准化（11 个编号目录 + 00 索引区 + 溯源编号 + 留痕台账），并提供：
+
+| 能力 | 入口 |
+|---|---|
+| 网页浏览全部项目、目录树、时间线、待补充总账、全文检索 | `serve` → `http://127.0.0.1:8765` |
+| 规范体检（合规 / 声明式合规 / 待整改，百分制） | `check` / 网页「体检」 |
+| **AI 入口按库不按池**：每个库一份 `00-7_AI接手提示词.md`，写明库的本机路径、阅读顺序、硬规则，整段复制给任何 AI 即可接手 | `aientry` |
+| 不合规的库一键升级为合规（先 dry-run 看计划，自动整库备份，不编内容） | `normalize` |
+| 断链检查（硬断链 / 仅写文件名的软提示分级） | `links` |
+| 一行留痕 + 一致性台账 | `log` |
+| 按项目勾选打包 `.poolpkg`（manifest + sha256 + 体检结论），三策略导入 | `export` / `import` / 网页 |
+| 从零初始化一个标准池（给没用过的人） | `init`（交互向导）/ 网页「一键建池」 |
+| 云备份到 Cloudflare R2 或任何 S3 兼容存储（rclone） | `backup init\|push\|pull\|ls\|check` |
+| 只读静态站导出，拷 U 盘双击可看 | `site` |
 
 ## 快速开始
 
 ```powershell
-cd D:\!Project\项目\AI信息共享池工具
-python pool.py serve "D:\Desktop\AI信息共享池"      # 起服务，自动开浏览器 127.0.0.1:8765
-python pool.py check "D:\Desktop\AI信息共享池"      # 命令行体检
-python pool.py site  "D:\Desktop\AI信息共享池" -o dist   # 导出只读静态站（可拷 U 盘）
+git clone https://github.com/bob1wang/ai-information-sharing-pool.git
+cd ai-information-sharing-pool
+python pool.py doctor                      # 环境自检：全 ✓ 再往下
+python pool.py init D:\AI信息共享池          # 从零建池：问三句（池名 / 维护者 / 带不带示例库）
+python pool.py serve D:\AI信息共享池          # 打开 http://127.0.0.1:8765
+python pool.py newlib D:\AI信息共享池 "第一个项目"
 ```
 
-也可以双击 `启动.bat`（记住池路径后可直接双击，见 `data\config.json`）。
+Windows 也可以双击 `启动.bat`。整个文件夹拷到任何盘、任何目录都能直接跑——代码里没有硬编码路径，`data\config.json` 只记池的位置和端口。
 
-> **这个目录可以随便放**：`启动.bat` 用 `%~dp0` 定位自己，代码里没有硬编码路径；`data\config.json` 只记池的位置和端口。整个 `AI信息共享池工具` 文件夹拷到任何盘任何目录都能直接跑（当前位于 `D:\!Project\项目\AI信息共享池工具`）。
+已有池？直接 `python pool.py serve <你的池目录>` 即可。
 
-## 网页能做的事（v0.5，不用记命令）
-
-服务起来后 `http://127.0.0.1:8765` 就是全部入口，七个视图：
-
-- **总览**：全池评分环、合规/声明式/待整改分布、17 周活跃热力图、每个库 16 天改动走势、库卡片（评分环 + 评级 + 篇数/体积/溯源 + 最近改动）
-- **项目库**：目录活跃度条形图、目录树、该库最近改动（= 这个项目的"过程"）
-- **文档**：正文 + 右侧大纲随滚动高亮 + 复制路径
-- **时间线**：按月分组、按类型（实施/决策/踩坑/验证…）筛
-- **规范体检**：四统计卡 + 每库分数条 + 问题明细
-- **待补充总账**：A/B/C 优先级筛选
-- **设置**：池目录（内置文件夹浏览器，换池即时生效）、端口、环境信息、Cloudflare R2（启用/测试/推送/拉取/看远端）、重建索引、从零建新池、导入
-
-六个弹层：一键建池向导（三步）、新建项目库、导入（拖拽 + 冲突策略）、导出（勾库打包）、文件夹浏览、命令面板（`Ctrl+K`）。
-
-静态站 `dist\index.html` 双击即用，功能同上但只读，顶栏显示"只读快照"。
-
-调试深链：`?open=wizard|newlib|import|export|palette`。
 ## 全部命令
 
 | 命令 | 说明 |
 |---|---|
-| `serve <池> [--port 8765] [--no-browser]` | 本地服务 |
-| `check <池>` | 规范体检（骨架/必备/元信息头/溯源/偏差声明/空目录） |
+| `serve <池> [--port 8765] [--no-browser]` | 本地服务（只绑 127.0.0.1） |
+| `check <池>` | 规范体检：骨架 / 必备索引 / 元信息头 / 溯源覆盖 / 偏差声明 / 空目录 |
+| `aientry <池> [--libs a,b] [--force]` | 按库生成 / 刷新 AI 入口 `00-7_AI接手提示词.md`，并挂到库 README；搬家后 `--force` 刷路径 |
+| `normalize <池> [--dry-run] [--no-backup]` | 不合规库 → 合规：改名归位、补 00-0~00-5、补目录占位、改写引用、补 README 元信息；自动整库备份 |
+| `links <池> [--all]` | 断链扫描；只列硬断链，`--all` 连软提示一起看 |
+| `log <池> "标题" "做了什么" --lib 库名` | 追加当日工作留痕，并在一致性台账记一行 |
 | `export <池> [--libs a,b] [-o x.poolpkg]` | 按项目打包导出 |
 | `import <池> <包> [--strategy incoming\|skip\|versioned] [--dry-run]` | 导入项目包 |
-| `site <池> [-o dist]` | 导出静态站 |
-| `newlib <池> <项目名>` | 在池内新建标准项目库骨架（每节带“写什么”提示） |
-| `init <目录> [--name 池名] [--owner 维护者] [--demo\|--no-demo] [--yes]` | 从零铺一个标准池（交互向导，见下节） |
-| `doctor` | 环境自检（Python / SQLite FTS5 / 模板 / 依赖 / rclone），给“就绪 / 有阻塞项”结论 |
-| `kit-snapshot <池>` | 把当前池机制区固化为模板包 |
+| `site <池> [-o dist]` | 导出只读静态站 |
+| `newlib <池> <项目名>` | 新建标准项目库骨架（每节带「写什么」提示，自带 AI 入口） |
+| `init <目录> [--name] [--owner] [--demo\|--no-demo] [--yes]` | 从零铺一个标准池 |
+| `doctor` | 环境自检（Python / FTS5 / 模板 / 写权限 / rclone） |
+| `kit-snapshot <池>` | 把当前池的机制区固化为自己的模板包 |
 | `backup <池> init\|push\|pull\|ls\|check` | 云备份（rclone / Cloudflare R2） |
 
-## 从零建一个标准池（给没用过这套东西的人）
+## 网页里能做什么
 
-```powershell
-python pool.py doctor                        # 先自检：全 ✓ 再往下
-python pool.py init D:\AI信息共享池           # 交互问三句：池名 / 维护者 / 带不带示例库
-python pool.py serve D:\AI信息共享池          # 浏览器打开就能看
-python pool.py newlib D:\AI信息共享池 "第一个项目"
-```
-
-铺出来的东西：`README.md`（池入口）、`开始使用.md`（新手三步）、`信息共享池规则.md`、两张提示词模板、`_AI助手信息\`（结构规范 + 自检脚本 + 留痕机制 + 能力清单）、`示例项目\`（17 篇虚构样板库，演示每节写到什么程度算合格）。
-
-- 不加 `--yes` 就逐项问答；非交互环境自动取默认值。
-- 目标目录必须为空或不存在，避免覆盖已有内容。
-- 铺完会写 `_AI助手信息\pool.json`（池名 / 维护者 / 时间），网页顶栏按它显示池名；并自动体检、打印“接下来三步”。
-- `templates\` = 通用匿名模板（可以发给任何人）；`kit\` = 我自己的池快照（只用于自己迁移）。`init` 优先用 `templates\`。
+七个视图：总览（评分环、17 周活跃热力图、每库改动走势）、项目库（目录活跃度、目录树、最近改动）、文档（正文 + 大纲联动）、时间线、规范体检、待补充总账、设置（换池 / 端口 / R2 / 重建索引 / 建池 / 导入）。
+弹层：一键建池向导、新建项目库、导入（拖拽 + 冲突策略）、导出（勾库打包）、文件夹浏览、**⇪ AI 入口**（展示该库 00-7 代码块 + 绝对路径，一键复制）、命令面板（`Ctrl+K`）。
 
 ## 目录
 
 ```
-D:\!Project\项目\AI信息共享池工具\
 ├── pool.py            # CLI 入口
-├── app\               # scan / md2html / check / pack / search / server / site / backup
-├── web\               # 前端（index.html / style.css / app.js），服务与静态共用
-├── templates\         # 通用匿名模板包（init 默认用它，任何人可用）
-├── kit\               # 我的池快照（自己迁移用，含个人路径）
-├── data\              # config.json、pool.db（索引缓存，可删）
-├── dist\              # site 导出的静态站（可删）
+├── app\               # scan / md2html / check / pack / search / server / site / backup / aientry / normalize
+├── web\               # 前端（index.html / style.css / app.js），服务与静态站共用
+├── templates\         # 通用匿名模板包（init 默认用它，任何人可用；含示例项目库）
+├── data\              # 运行时生成：config.json、pool.db 索引缓存、backups\（不入库）
+├── dist\              # site 导出的静态站（不入库）
 └── 启动.bat
 ```
 
 ## 三条设计约束
 
-1. **对池只读**：只有 `import/newlib/init/site/export` 会写盘，且都是显式命令。
-2. **索引可重建**：`data\pool.db` 是缓存，删了会自动重建（229 篇约 0.3 秒）。
-3. **只绑本机**：服务固定 `127.0.0.1`，池里有内部资料，不要改成 `0.0.0.0`。
+1. **对池只读**：除显式的建 / 导 / 维护命令（`init / newlib / import / normalize / aientry / log`）外，其余命令不写盘。
+2. **索引可重建**：`data\pool.db` 是缓存，删了自动重建。
+3. **只绑本机**：服务固定 `127.0.0.1`；池里常有内部资料，不要改成 `0.0.0.0`。凭证只存本机 `config.json`，永不进池、不进导出包。
 
-## 项目内文档
+## 给 AI 用这个池：口径
 
-工具的完整说明、决策、踩坑、实测与换机 SOP 都在池里：
-`D:\Desktop\AI信息共享池\信息池工具\`（从 `README.md` 或 `00_索引与导读\00-5_接手快速上手指南.md` 进）。
+**AI 入口按库，不按池。** 干哪个项目的活，就发哪个库的 `00_索引与导读\00-7_AI接手提示词.md`，不要把整池 README 丢给 AI 让它「自己看着办」。每个库 README 头部都有一行 `> **AI 入口**：` 指向它。
+
+## License
+
+MIT

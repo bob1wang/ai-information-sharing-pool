@@ -1,0 +1,285 @@
+# -*- coding: utf-8 -*-
+"""AI 入口：为每个项目库生成 00-7_AI接手提示词.md（按库，不按池）。
+
+设计：
+- 内容按真实文件树生成：绝对路径、目录清单、强制阅读顺序、三条铁律、回写规矩；
+- 「本库特别注意」优先沿用已有 00-7 里的手写内容（刷新路径时不丢经验）；
+- 自动补充几条机器可判断的提醒（未启用 [Sxx]、证据区目录、无 00-5 等）。
+只写 00_索引与导读/00-7_AI接手提示词.md 与 README.md 的「AI 入口」行，不碰其他文件。
+"""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+SKIP = {'.git', 'node_modules', '__pycache__', 'old'}
+MARK = '<!-- generated-by: pool.py aientry -->'
+FILE = '00-7_AI接手提示词.md'
+STD_LABEL = {
+    '00': '索引与导读', '01': '整体架构', '02': '模块关系', '03': '实施过程', '04': '关键决策',
+    '05': '问题与踩坑', '06': '解决方案', '07': '优化调整', '08': '效果与验证',
+    '09': '运维SOP', '10': '原始资料', '11': '项目成果',
+}
+EVIDENCE_HINT = ('原始资料', '源文', '证据', '快照', '附录')
+
+
+def _read(p: Path) -> str:
+    return p.read_text(encoding='utf-8', errors='replace')
+
+
+def _write(p: Path, s: str):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(s, encoding='utf-8', newline='\n')
+
+
+def _md(lib: Path):
+    return [p for p in lib.rglob('*.md') if not any(x in SKIP for x in p.parts)]
+
+
+def _desc(lib: Path) -> str:
+    rp = lib / 'README.md'
+    if not rp.exists():
+        return '（README 缺失，请先补一句话定位）'
+    lines = _read(rp).splitlines()
+    body = False
+    buf = []
+    for ln in lines:
+        if ln.startswith('## '):
+            if body and buf:
+                break
+            body = True
+            continue
+        if body and ln.strip() and not ln.startswith(('>', '|', '#', '```', '-', '!')):
+            buf.append(ln.strip())
+            if len(''.join(buf)) > 120:
+                break
+    s = ' '.join(buf)
+    s = re.sub(r'【(自拟|实测|待补充)】<u>(.*?)</u>', r'\2', s)      # 去掉标注包装，只留内容
+    s = re.split(r'[。；;]\s*依据[:：]', s)[0].strip()
+    return s[:160] or '（README 第一节为空，请补一句话定位）'
+
+
+def _existing_overrides(target: Path, lib: Path) -> tuple[str, list[str]]:
+    """从已有 00-7 里抠手写的东西：一句话定位（「路径：」下一行）与阅读顺序清单；文件仍存在才沿用。"""
+    if not target.exists():
+        return '', []
+    s = _read(target)
+    desc = ''
+    m = re.search(r'^路径[:：].*\n([^\n【\n][^\n]{4,200})$', s, re.M)
+    if m:
+        desc = m.group(1).strip()
+    order = []
+    m = re.search(r'【(?:强制上手流程|阅读顺序)[^\n]*】\n((?:\s+\d+\.\s+[^\n]+\n?)+)', s)
+    if m:
+        for ln in m.group(1).splitlines():
+            f = re.sub(r'^\s*\d+\.\s*', '', ln).strip()
+            if f and (lib / f).exists():
+                order.append(f)
+    return desc, order
+
+
+def _tree(lib: Path, limit=24) -> str:
+    out = []
+    dirs = sorted([p for p in lib.iterdir() if p.is_dir() and p.name not in SKIP], key=lambda x: x.name)
+    for d in dirs:
+        n = sum(1 for _ in d.rglob('*.md'))
+        first = next((p.name for p in sorted(d.iterdir()) if p.is_file()), '')
+        label = STD_LABEL.get(d.name[:2], '项目专属章')
+        out.append(f'├── {d.name}/   ({n} 篇，{label})' + (f'  例：{first}' if first else ''))
+    roots = sorted(p.name for p in lib.iterdir() if p.is_file() and p.name != 'README.md')
+    if roots:
+        out.append(f'└── （库根散文件）{", ".join(roots[:6])}')
+    return '\n'.join(out[:limit])
+
+
+def _first_doc(lib: Path, dirname: str) -> str:
+    d = lib / dirname
+    if not d.is_dir():
+        return ''
+    c = sorted(p for p in d.iterdir() if p.suffix == '.md')
+    return f'{dirname}/{c[0].name}' if c else ''
+
+
+def _find_index(lib: Path, pat: str) -> str:
+    d = lib / '00_索引与导读'
+    if not d.is_dir():
+        return ''
+    c = sorted(p for p in d.iterdir() if p.suffix == '.md' and re.search(pat, p.name))
+    return f'00_索引与导读/{c[0].name}' if c else ''
+
+
+def _order(lib: Path) -> list[str]:
+    o = ['README.md']
+    for pat in (r'00-5[_-].*接手', r'00-5[_-].*上手'):
+        f = _find_index(lib, pat)
+        if f:
+            o.append(f)
+            break
+    for d in ('01_整体架构', '04_关键决策', '05_问题与踩坑', '11_项目成果'):
+        f = _first_doc(lib, d)
+        if f:
+            o.append(f)
+    f = _find_index(lib, r'00-4[_-]')
+    if f:
+        o.append(f)
+    return o
+
+
+def _existing_notes(p: Path) -> str:
+    """从已有 00-7 里抠出「本库特别注意」段落（保留手写经验）。"""
+    if not p.exists():
+        return ''
+    s = _read(p)
+    m = re.search(r'【本库特别注意】\n(.*?)(?=\n【|\n```|\Z)', s, re.S)
+    return m.group(1).strip() if m else ''
+
+
+def _auto_notes(lib: Path) -> list[str]:
+    docs = _md(lib)
+    notes = []
+    sxx = sum(1 for p in docs if re.search(r'\[S\d', _read(p)))
+    if docs and sxx == 0:
+        notes.append('本库**未启用 [Sxx] 溯源编号**，证据靠文字级来源说明；不要凭空补编号，补号必须回原始材料核对。')
+    ev = [d.name for d in lib.iterdir() if d.is_dir() and any(h in d.name for h in EVIDENCE_HINT)]
+    if ev:
+        notes.append(f'`{"`、`".join(ev)}` 是证据原件区，一律禁改。')
+    if not (lib / '00_索引与导读' / '00-5_接手快速上手指南.md').exists() and not _find_index(lib, r'00-5[_-]'):
+        notes.append('本库没有 00-5 接手指南，按上面的阅读顺序直接读正文。')
+    todo = lib / '00_索引与导读' / '00-4_待补充与未决事项总表.md'
+    if todo.exists():
+        n = len(re.findall(r'^\|\s*[A-Z]?\d+', _read(todo), re.M))
+        if n:
+            notes.append(f'`00-4` 当前登记约 {n} 条待补充，动手前先扫一眼，别重复踩已知的坑。')
+    return notes
+
+
+def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order: list[str] | None = None) -> str:
+    today = time.strftime('%Y-%m-%d')
+    order = order or _order(lib)
+    order_s = '\n'.join(f'  {i + 1}. {x}' for i, x in enumerate(order))
+    notes_s = '\n'.join(x if x.lstrip().startswith(('-', '*')) else f'- {x}' for x in notes) or '- （暂无）'
+    return f'''你是「{lib.name}」项目的 AI。该项目的历史资料已经结构化归档，你的工作是接手并继续推进，同时**维护这个资料库本身**。
+
+【资料位置——只有这一个库】
+路径：{lib}
+{desc or _desc(lib)}
+
+库内结构（真实清单，{today} 扫描）：
+{_tree(lib)}
+
+【强制上手流程，不得跳步】
+{order_s}
+
+【三条铁律】
+1. 只在本库内活动。不做跨库修改；需要别的库的信息，去读，不要改。
+2. 不编造。没有依据的内容标【自拟】<u>…</u>；拿不准的事实标【待补充】并登记 00-4；凭证、密码、Token 不写入任何文件。
+3. 改完项目 ≠ 任务结束。改动必须同步回写本库（03 过程 / 04 决策 / 05 踩坑 / 08 验证 / 11 成果），并在池根 `_AI助手信息\\工作留痕\\<当天日期>.md` 记一条留痕。**回写完成才算任务结束。**
+
+【回写规矩】
+- 改动前先凭锚点（条目编号 / [Sxx] / 关键词）搜出"哪些文件记载了这个事实"，列成回写清单；
+- 更新 ≠ 抹除：旧值保留、加注"更正于 <日期>"，再写新值；
+- 回写后用锚点 grep 复核，确认无旧值残留；
+- 证据原件区（`10_原始资料` 及本库标注为证据的目录）一律禁改。
+
+【本库特别注意】
+{notes_s}
+
+【工作方式】
+- 每个动作完成后报告：做了什么 / 结果数字 / 出处文件 / 下一步建议。
+- 不确定就说"待查证 + 应查哪份文档"，不猜。
+- 对外动作（发消息、发布、通知他人）先问用户再执行。
+'''
+
+
+def build_doc(root: Path, lib: Path, notes: list[str], desc: str = '', order: list[str] | None = None) -> str:
+    ver = ''
+    rp = lib / 'README.md'
+    if rp.exists():
+        m = re.search(r'\*\*版本\*\*：\s*([^｜|\n]+)', _read(rp))
+        ver = m.group(1).strip() if m else ''
+    prompt = build_prompt(root, lib, notes, desc, order)
+    return f'''{MARK}
+# 00-7 AI 接手提示词 · {lib.name}
+
+> **这份文件是给 AI 看的，不是给人看的。** 人类接手请读同目录 `00-5_接手快速上手指南.md`。
+> **用法**：把下面「提示词正文」整段复制，发给任何 AI（Claude / GPT / 豆包 / 本地 Agent），它就知道自己该在哪个库、按什么规矩干活。
+> **所属池**：`{root}`{f' ｜ **版本**：{ver}' if ver else ''}
+> **生成**：{time.strftime('%Y-%m-%d %H:%M')} by `pool.py aientry`；路径与文件清单每次运行自动刷新，「本库特别注意」段落沿用已有内容，可手工补充（下一次刷新会保留）。
+
+---
+
+## 一、提示词正文（复制整段发给 AI）
+
+```
+{prompt}```
+
+---
+
+## 二、这份提示词为什么这样写
+
+| 设计点 | 原因 |
+|---|---|
+| 路径写死、只给一个库 | 防止 AI 把整个池当工作区、跨库"纠错"把对的改错（池规则第三条：按库隔离） |
+| 阅读顺序写成具体文件 | AI 的第一跳决定它后续所有行为；不指定就会从 01 线性读，漏掉决策与待办 |
+| 铁律 3 = 回写 | 这是整个共享池存在的意义：AI 换了一代又一代，经验要留下来 |
+| 本库特别注意 | 每个库有自己的坑，通用模板覆盖不到；这一段可以手工改，刷新时保留 |
+
+【自拟】<u>阅读顺序由工具按「README → 00-5 → 架构 → 决策 → 踩坑 → 成果 → 00-4」的固定策略挑选真实文件；库路径与目录清单为生成时刻的扫描结果。</u>
+'''
+
+
+def ensure_readme_line(lib: Path) -> bool:
+    rp = lib / 'README.md'
+    if not rp.exists():
+        return False
+    s = _read(rp)
+    if 'AI 入口' in s:
+        return False
+    line = '> **AI 入口**：`00_索引与导读/00-7_AI接手提示词.md` —— 把其中代码块整段发给任何 AI，它就知道只在本库工作、按规矩回写。'
+    lines = s.split('\n')
+    for i, ln in enumerate(lines):
+        if ln.startswith('> **入口**'):
+            lines.insert(i + 1, line)
+            break
+    else:
+        for i, ln in enumerate(lines):
+            if ln.startswith('> ') and i + 1 < len(lines) and not lines[i + 1].startswith('> '):
+                lines.insert(i + 1, line)
+                break
+        else:
+            lines.insert(1, line)
+    _write(rp, '\n'.join(lines))
+    return True
+
+
+def gen_lib(root: Path, lib: Path, force=False, extra_notes=()) -> dict:
+    target = lib / '00_索引与导读' / FILE
+    if target.exists() and not force and MARK not in _read(target):
+        return {'lib': lib.name, 'action': 'skipped(handwritten)'}
+    notes = []
+    hand = _existing_notes(target)
+    notes += [hand] if hand else []
+    notes += [x for x in _auto_notes(lib) if x not in hand]
+    notes += list(extra_notes)
+    desc, order = _existing_overrides(target, lib)
+    action = 'updated' if target.exists() else 'created'
+    _write(target, build_doc(root, lib, notes, desc, order))
+    readme = ensure_readme_line(lib)
+    return {'lib': lib.name, 'action': action, 'readme_line': readme, 'notes': len(notes)}
+
+
+def list_libs(root: Path) -> list[Path]:
+    out = []
+    for d in sorted(root.iterdir()):
+        if d.is_dir() and not d.name.startswith(('_', '.')) and (d / 'README.md').exists():
+            out.append(d)
+    return out
+
+
+def run(root: str | Path, libs=None, force=False) -> list[dict]:
+    root = Path(root)
+    targets = list_libs(root)
+    if libs:
+        targets = [t for t in targets if t.name in set(libs)]
+    return [gen_lib(root, t, force) for t in targets]
