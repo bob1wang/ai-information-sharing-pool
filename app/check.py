@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""规范体检：把《信息库结构规范》的检查项变成可计算的分数。只读。"""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+from .scan import read_text, parse_meta_header
+
+STD_DIRS = ['01_整体架构', '02_模块关系', '03_实施过程', '04_关键决策', '05_问题与踩坑',
+            '06_解决方案', '07_优化调整', '08_效果与验证', '09_运维SOP', '10_原始资料', '11_项目成果']
+REQ = ['00-1', '00-2', '00-3', '00-4', '00-5']
+META_KEYS = ['同步目标', '标注规则', '编造禁令', '入口']
+SKIP = {'.git', 'node_modules', '__pycache__'}
+
+
+def check_library(lib: Path) -> dict:
+    dirs = [p.name for p in lib.iterdir() if p.is_dir() and p.name not in SKIP]
+    hits = [d for d in STD_DIRS if d in dirs]
+    idx_dirs = [d for d in dirs if d.startswith('00')]
+    idx_files = []
+    if idx_dirs:
+        idx_files = [p.name for p in (lib / idx_dirs[0]).iterdir() if p.is_file()]
+
+    found, missing, old = [], [], []
+    for r in REQ:
+        n = r.split('-')[1]
+        if any(re.match(rf'^00-{n}[_-]', f) for f in idx_files):
+            found.append(r)
+        elif any(re.match(rf'^00-0{n}[_-]', f) for f in idx_files):
+            old.append(r)
+        else:
+            missing.append(r)
+
+    readme = lib / 'README.md'
+    meta_hit = 0
+    if readme.exists():
+        head = '\n'.join(read_text(readme).splitlines()[:20])
+        meta_hit = sum(1 for k in META_KEYS if k in head)
+
+    md = [p for p in lib.rglob('*.md') if not any(x in SKIP for x in p.parts)]
+    sxx = sum(1 for p in md if re.search(r'\[S\d', read_text(p)))
+    sxx_ratio = (sxx / len(md)) if md else 0
+
+    dev = any(p.is_file() and '编号映射与规范偏差' in p.name for p in lib.rglob('*.md'))
+
+    empty = 0
+    for d in lib.iterdir():
+        if d.is_dir() and d.name not in SKIP:
+            if not any(x.is_file() for x in d.rglob('*')):
+                empty += 1
+
+    skel_ok = len(hits) == 11
+    score = (30 * len(hits) / 11
+             + 20 * len(found) / len(REQ)
+             + 15 * meta_hit / 4
+             + 20 * sxx_ratio
+             + (10 if dev else 0)
+             + (5 if empty == 0 else max(0, 5 - empty)))
+
+    if skel_ok and not missing and not old and meta_hit == 4:
+        grade = '合规'
+    elif dev and meta_hit >= 3:
+        grade = '声明式合规'
+    else:
+        grade = '待整改'
+
+    issues = [x for x in [
+        '' if skel_ok else f'缺标准目录 {11 - len(hits)} 个',
+        '' if idx_dirs else '缺 00 索引目录',
+        '' if not missing else '缺必备文件 ' + '/'.join(missing),
+        '' if meta_hit == 4 else f'元信息头缺 {4 - meta_hit} 项',
+        '' if sxx_ratio > 0.5 else f'溯源覆盖偏低 {round(sxx_ratio*100)}%',
+        '' if dev else '无 00-0 偏差声明',
+        '' if empty == 0 else f'{empty} 个空目录',
+    ] if x]
+    if grade == '合规':  # 已合规的库不再提示偏差声明
+        issues = [x for x in issues if '偏差声明' not in x]
+
+    return {
+        'name': lib.name,
+        'docs': len(md),
+        'skeleton': f'{len(hits)}/11',
+        'skeleton_hits': len(hits),
+        'index_dir': idx_dirs[0] if idx_dirs else '',
+        'required': '齐' if not missing and not old else ('缺 ' + '/'.join(missing) if missing else '旧命名 ' + '/'.join(old)),
+        'required_missing': missing,
+        'required_old': old,
+        'meta': f'{meta_hit}/4',
+        'sxx': f'{round(sxx_ratio * 100)}% ({sxx}/{len(md)})',
+        'sxx_ratio': round(sxx_ratio, 3),
+        'dev': '有' if dev else '无',
+        'empty_dirs': empty,
+        'grade': grade,
+        'score': round(score),
+        'issues': issues,
+    }
+
+
+def check_pool(root: str | Path) -> dict:
+    root = Path(root)
+    libs = []
+    for p in sorted(root.iterdir()):
+        if not p.is_dir() or p.name.startswith(('_', '.')) or p.name in SKIP:
+            continue
+        libs.append(check_library(p))
+    grades = {}
+    for l in libs:
+        grades[l['grade']] = grades.get(l['grade'], 0) + 1
+    avg = round(sum(l['score'] for l in libs) / len(libs)) if libs else 0
+    return {'root': str(root), 'checked_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'libraries': libs, 'grades': grades, 'avg_score': avg,
+            'need_fix': [l['name'] for l in libs if l['grade'] == '待整改']}
+
+
+def annotate_pool(pool: dict) -> dict:
+    """把体检评级挂到 pool 的每个库上，前端只认 check 一个口径。"""
+    r = check_pool(pool['root'])
+    by = {l['name']: l for l in r['libraries']}
+    for lib in pool['libraries']:
+        c = by.get(lib['name'], {})
+        lib['grade'] = c.get('grade', '待整改')
+        lib['score'] = c.get('score', 0)
+        lib['issues'] = c.get('issues', [])
+    pool['check'] = {'avg_score': r['avg_score'], 'grades': r['grades'],
+                     'need_fix': r['need_fix'], 'checked_at': r['checked_at']}
+    return pool

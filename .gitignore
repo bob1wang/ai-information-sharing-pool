@@ -1,0 +1,13 @@
+# 系统 / Office 临时文件
+desktop.ini
+~$*
+*.tmp
+Thumbs.db
+# 快捷方式
+*.lnk
+# Git 冲突残留
+*.orig
+# 助手自身（exe 只是工具，不需要被仓库管理）
+仓库助手.exe
+仓库助手.bat
+仓库助手.sh

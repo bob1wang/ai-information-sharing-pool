@@ -1,0 +1,527 @@
+# -*- coding: utf-8 -*-
+"""AI 信息共享池工具 · 命令行入口
+
+用法：
+  python pool.py serve  <池目录> [--port 8765]      启动本地服务（浏览器查看）
+  python pool.py check  <池目录>                    规范体检（七库红黄绿）
+  python pool.py export <池目录> --libs A,B -o x.poolpkg   导出所选项目库
+  python pool.py import <池目录> <包.poolpkg> [--strategy incoming|skip|versioned]
+  python pool.py site   <池目录> -o <输出目录>      导出只读静态站（U 盘/内网可看）
+  python pool.py newlib <池目录> <项目名>           按规范生成新项目库骨架
+  python pool.py init   <新池目录> [--name 名称] [--owner 我] [--no-demo] [--yes]
+                                                    从零搭一个标准池（新手入口，可带示例库）
+  python pool.py doctor                            环境自检（Python/FTS5/模板/写权限/rclone）
+  python pool.py kit-snapshot <池目录>              把当前池的机制区固化为模板包
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from app.check import check_pool          # noqa: E402
+from app.pack import export_libs, import_package, inspect_package  # noqa: E402
+from app.scan import scan_pool            # noqa: E402
+
+KIT = HERE / 'kit'
+TPL = HERE / 'templates'
+DATA = HERE / 'data'
+STD_SECS = [
+    ('00', '索引与导读'), ('01', '整体架构'), ('02', '模块关系'), ('03', '实施过程'),
+    ('04', '关键决策'), ('05', '问题与踩坑'), ('06', '解决方案'), ('07', '优化调整'),
+    ('08', '效果与验证'), ('09', '运维SOP'), ('10', '原始资料'), ('11', '项目成果'),
+]
+DEMO_NAME = '示例项目'
+
+
+def _w(s: str) -> int:
+    return sum(2 if ord(c) > 127 else 1 for c in s)
+
+
+def _pad(s: str, n: int, right: bool = False) -> str:
+    s = str(s)
+    gap = max(0, n - _w(s))
+    return (' ' * gap + s) if right else (s + ' ' * gap)
+
+
+def cmd_check(args):
+    r = check_pool(args.pool)
+    print(f'\nAI信息共享池 · 规范体检   {r["checked_at"]}')
+    print(f'根目录：{r["root"]}   平均分：{r["avg_score"]}\n')
+    cols = [('库', 16), ('文档', 5), ('骨架', 12), ('必备', 22), ('元信息', 7), ('溯源', 17), ('声明', 5), ('空', 3), ('分', 4), ('评级', 12)]
+    print(''.join(_pad(c, w) for c, w in cols))
+    print('-' * 100)
+    for l in r['libraries']:
+        row = [l['name'], l['docs'], l['skeleton'], l['required'], l['meta'], l['sxx'], l['dev'], l['empty_dirs'], l['score'], l['grade']]
+        print(''.join(_pad(v, w) for v, (_, w) in zip(row, cols)))
+    print('-' * 100)
+    print(f'评级汇总：{r["grades"]}   需整改：{r["need_fix"] or "无"}')
+    for l in r['libraries']:
+        if l['issues'] and l['grade'] != '合规':
+            print(f'  · {l["name"]}：' + '；'.join(l['issues']))
+    return 0
+
+
+def cmd_serve(args):
+    from app.server import serve
+    serve(args.pool, args.port, open_browser=not args.no_browser)
+    return 0
+
+
+def cmd_export(args):
+    libs = [x.strip() for x in (args.libs or '').split(',') if x.strip()]
+    out = args.out or f'pool-{args.libs.replace(",", "-") if args.libs else "all"}.poolpkg'
+    info = export_libs(args.pool, libs, out)
+    print(f'已导出：{info["out"]}')
+    print(f'  包含 {len(info["libs"])} 个库：{"、".join(info["libs"]) or "（无）"}')
+    print(f'  {info["files"]} 个文件，原体积 {info["bytes"] / 1048576:.2f} MB，压缩包 {info["mb"]} MB')
+    return 0
+
+
+def cmd_import(args):
+    info = inspect_package(args.package)
+    print(f'预检：{info["package"]}')
+    print(f'  条目 {info["entries"]}，库 {info["libs"]}，schema {info["schema"]}，导出于 {info["exportedAt"]}')
+    if info['unsafe']:
+        print(f'  ✗ 发现不安全路径：{info["unsafe"][:5]}')
+        return 2
+    if args.dry_run:
+        print(f'  将导入 {len(info["libs"])} 个库：{"、".join(info["libs"])}（dry-run，未写入）')
+        return 0
+    r = import_package(args.pool, args.package, args.strategy)
+    if not r['ok']:
+        print('导入失败：', r)
+        return 2
+    for it in r['items']:
+        print(f'  · {it["lib"]} → {it["action"]}（{it.get("docs")} 篇，{it.get("grade")}）')
+    return 0
+
+
+def cmd_site(args):
+    from app.site import export_site
+    info = export_site(args.pool, args.out)
+    print(f'静态站已生成：{info["out"]}')
+    print(f'  页面 {info["docs"]} 篇，整站 {info["mb"]} MB（只读，可直接双击 index.html）')
+    print(f'  直接用浏览器打开：{Path(info["out"]) / "index.html"}')
+    return 0
+
+
+def cmd_backup(args):
+    from app.backup import main as backup_main
+    return backup_main(args.rest)
+
+
+def cmd_newlib(args):
+    root = Path(args.pool)
+    name = args.name
+    lib = root / name
+    if lib.exists():
+        print(f'已存在同名目录：{lib}')
+        return 2
+    lib.mkdir(parents=True)
+    for no, label in STD_SECS:
+        (lib / f'{no}_{label}').mkdir()
+    (lib / '00_索引与导读').mkdir(exist_ok=True)
+    write_readme(lib, name)
+    write_index_stubs(lib, name)
+    stub = lib / '01_整体架构' / '01-1_项目定位与目标.md'
+    stub.write_text('''# 项目定位与目标
+
+> 状态：骨架 ｜ 写清"为什么做、做到什么算成、不做什么"
+
+## 一、一句话
+
+【待补充】谁，在什么场景，用它解决什么问题。
+
+## 二、目标（可验收）
+
+| 编号 | 目标 | 怎么算达成 |
+|---|---|---|
+| G1 | 【待补充】 | 【待补充：可观测的数字或现象】 |
+
+## 三、边界（明确不做）
+
+- 【待补充】容易被误解为"也该做"的事，列出来挡掉。
+''', encoding='utf-8')
+    hints = {
+        '02': '模块 / 接口 / 依赖 / 数据流；一张表列清"谁调用谁"',
+        '03': '按批次记：做了什么 → 出了什么问题 → 结论；文件名带日期更好',
+        '04': '一条决策写三件事：选了什么、否了什么、为什么',
+        '05': '症状 → 根因 → 修法 → 教训；没查明就写"未查明 + 【待补充】"',
+        '06': '只写能复用的做法；一次性临时手段不放这',
+        '07': '改前 → 改后 → 为什么有效 → 代价',
+        '08': '只写测过的；没测的单独列"未验证"',
+        '09': '怎么启动、怎么排错、怎么交接；命令要能直接复制',
+    }
+    for no, label in STD_SECS[2:10]:
+        p = lib / f'{no}_{label}' / f'{no}-1_{label}.md'
+        p.write_text(f'# {label}\n\n> 状态：骨架 ｜ 本节写什么：{hints.get(no, "随项目推进填写")}\n\n【待补充】\n', encoding='utf-8')
+    (lib / '10_原始资料' / '10-0_原始资料清单.md').write_text(
+        '# 原始资料清单\n\n> 原件只放不加工；登记来源、日期、支撑哪条结论。\n\n'
+        '| 编号 | 文件 | 类型 | 来源 | 日期 | 支撑 |\n|---|---|---|---|---|---|\n| `[S01]` | （待放） | — | — | — | — |\n',
+        encoding='utf-8')
+    (lib / '11_项目成果' / '11-1_成果总表.md').write_text(
+        '# 项目成果总表\n\n> 交付了什么、在哪、谁验的；下线也要留行。\n\n'
+        '| 编号 | 交付物 | 位置 | 交付日期 | 验收人 | 状态 |\n|---|---|---|---|---|---|\n| D1 | （待填） | — | — | — | 草案 |\n',
+        encoding='utf-8')
+    print(f'已生成项目库骨架：{lib}')
+    print(f'  下一步：填 README 第一节与 00-4 待补充总账；有内容后跑 pool.py check "{root}"')
+    return 0
+
+
+def write_readme(lib: Path, name: str):
+    (lib / 'README.md').write_text(f'''# {name} · 文件集合总索引
+
+> **同步目标**：{lib}
+> **版本**：v0.1 ｜ **最后核对**：{__import__("time").strftime("%Y-%m-%d")} ｜ **维护者**：（待填）
+> **结构合规**：合规（骨架新建）
+> **标注规则**：【自拟】= 归纳推断 ｜【实测】= 本次核对 ｜【待补充】= 缺失待定 ｜ [Sxx] = 溯源编号
+> **编造禁令**：本库不含源文件中没有的事实、日期、数字或结论。
+> **入口**：先读 `00_索引与导读/00-5_接手快速上手指南.md`
+
+---
+
+## 一、这个库是什么
+
+【待补充】项目一句话定位。
+
+## 二、目录树
+
+```
+{name}\\
+├── README.md
+├── 00_索引与导读\\  00-1 资料边界 / 00-2 来源对照 / 00-3 自拟项 / 00-4 待补充 / 00-5 上手
+├── 01_整体架构\\ … 09_运维SOP\\
+├── 10_原始资料\\    证据原件，只读
+└── 11_项目成果\\    交付物与成果台账
+```
+
+## 三、阅读导航
+
+| 你想干什么 | 读哪里 |
+|---|---|
+| 30 秒了解项目 | 本文第一节 |
+| 接手前看欠账 | `00_索引与导读/00-4_待补充与未决事项总表.md` |
+| 查信息出处 | `00_索引与导读/00-2_来源与可追溯性对照表.md` |
+''', encoding='utf-8')
+
+
+def write_index_stubs(lib: Path, name: str):
+    d = lib / '00_索引与导读'
+    docs = {
+        '00-1_资料边界与检索说明.md': '# 资料边界与检索说明\n\n## 检索范围\n\n【待补充】\n\n## 纳入与排除\n\n【待补充】\n',
+        '00-2_来源与可追溯性对照表.md': '# 来源与可追溯性对照表\n\n| 编号 | 来源 | 类型 | 位置 | 支撑的事实 |\n|---|---|---|---|---|\n| `[S01]` | （待填） | 会话口述 | — | — |\n',
+        '00-3_自拟项清单.md': '# 自拟项清单\n\n| 编号 | 自拟内容 | 所在位置 | 依据 |\n|---|---|---|---|\n',
+        '00-4_待补充与未决事项总表.md': '# 待补充与未决事项总表\n\n| 编号 | 事项 | 为什么重要 | 状态 |\n|---|---|---|---|\n| `A01` | 项目目标与边界 | 决定后面所有内容 | 待补充 |\n',
+        '00-5_接手快速上手指南.md': f'# 接手快速上手指南\n\n## 一句话\n\n【待补充】\n\n## 阅读顺序\n\n1. README → 2. 00-4 欠账 → 3. 01-1 定位\n\n## 动手前红线\n\n| 红线 | 说明 |\n|---|---|\n| 不改 10_原始资料 | 证据原件只读 |\n| 凭证不入库 | 密码/Key 一律不写 |\n',
+    }
+    for fn, body in docs.items():
+        (d / fn).write_text(body, encoding='utf-8')
+
+
+def _ask(prompt: str, default: str) -> str:
+    try:
+        if not sys.stdin.isatty():
+            return default
+        s = input(f'{prompt} [{default}]: ').strip()
+        return s or default
+    except (EOFError, KeyboardInterrupt):
+        return default
+
+
+def _ask_yes(prompt: str, default: bool = True) -> bool:
+    d = 'Y/n' if default else 'y/N'
+    try:
+        if not sys.stdin.isatty():
+            return default
+        s = input(f'{prompt} [{d}]: ').strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return default
+    if not s:
+        return default
+    return s in ('y', 'yes', '是', '好', '1')
+
+
+def _render_text(t: str, ctx: dict) -> str:
+    for k, v in ctx.items():
+        t = t.replace('{{' + k + '}}', str(v))
+    return t
+
+
+def _lib_table(root: Path) -> tuple[str, int]:
+    """扫描池内项目库，生成 README 用的地图表。"""
+    rows, n = [], 0
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        if d.name.startswith(('_', '.')):
+            continue
+        if not (d / 'README.md').exists():
+            continue
+        n += 1
+        docs = len([p for p in d.rglob('*.md')])
+        hint = '样板库，看完可删' if d.name == DEMO_NAME else '（待补充：一句话说明）'
+        rows.append(f'| `{d.name}` | {docs} 篇 | {hint} | `{d.name}/README.md` |')
+    if not rows:
+        return ('| （还没有项目库） | — | 用 `newlib` 建第一个，或看 `示例项目` | — |', 0)
+    head = '| 库 | 文档 | 是什么 | 入口 |\n|---|---|---|---|\n'
+    return head + '\n'.join(rows), n
+
+
+def cmd_init(args):
+    root = Path(args.dir).expanduser().resolve()
+    if root.exists() and any(root.iterdir()):
+        print(f'目标目录非空，拒绝初始化：{root}')
+        print('  换一个空目录，或先手动清空（init 不会覆盖已有内容）')
+        return 2
+
+    tpl = TPL if TPL.is_dir() and any(TPL.iterdir()) else KIT
+    if not tpl.is_dir() or not any(tpl.iterdir()):
+        print('✗ 找不到模板包（templates\\ 与 kit\\ 都没有内容）')
+        print('  工具目录被裁剪过？重新获取完整工具目录再试。')
+        return 2
+
+    inter = not args.yes
+    print('\n=== 初始化 AI 信息共享池 ===')
+    name = args.name or (_ask('池名称', root.name or 'AI 信息共享池') if inter else (root.name or 'AI 信息共享池'))
+    owner = args.owner or (_ask('维护者（你的名字/花名）', os.environ.get('USERNAME') or '我') if inter else (os.environ.get('USERNAME') or '我'))
+    with_demo = True if args.demo is None else args.demo
+    if args.demo is None and inter:
+        with_demo = _ask_yes('是否放一个「示例项目」样板库（推荐，看懂后可删）', True)
+
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 1) 模板 → 池（示例项目随后单独处理，避免被变量渲染以外的逻辑干扰）
+    for p in tpl.iterdir():
+        if p.name == DEMO_NAME:
+            continue
+        dst = root / p.name
+        if p.is_dir():
+            shutil.copytree(p, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(p, dst)
+
+    # 2) 示例库
+    if with_demo and (tpl / DEMO_NAME).is_dir():
+        shutil.copytree(tpl / DEMO_NAME, root / DEMO_NAME)
+
+    # 3) 机制区必需子目录 + 当日留痕
+    for sub in ('工作留痕', '规范', '能力配置'):
+        (root / '_AI助手信息' / sub).mkdir(parents=True, exist_ok=True)
+
+    # 4) 变量渲染（文本文件全量替换）
+    import time
+    today = time.strftime('%Y-%m-%d')
+    (root / '_AI助手信息' / 'pool.json').write_text(json.dumps({
+        'name': name, 'owner': owner, 'createdAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'generator': 'pool.py init',
+    }, ensure_ascii=False, indent=2), encoding='utf-8')
+    ctx = {'POOL_NAME': name, 'POOL_PATH': str(root), 'OWNER': owner, 'DATE': today}
+    lib_table, lib_count = _lib_table(root)
+    ctx.update({'LIB_TABLE': lib_table, 'LIB_COUNT': lib_count,
+                'FIRST_LIB': DEMO_NAME if with_demo else '（用 newlib 建第一个）'})
+    exts = {'.md', '.txt', '.ps1', '.json', '.bat', '.cmd', '.yml', '.yaml'}
+    touched = 0
+    for p in root.rglob('*'):
+        if p.is_file() and p.suffix.lower() in exts:
+            try:
+                t = p.read_text(encoding='utf-8')
+            except UnicodeDecodeError:
+                continue
+            nt = _render_text(t, ctx)
+            if nt != t:
+                p.write_text(nt, encoding='utf-8')
+                touched += 1
+
+    # 5) 当日留痕第一条
+    log = root / '_AI助手信息' / '工作留痕' / f'{today}.md'
+    if not log.exists():
+        log.write_text(f'''# {today} · 工作留痕
+
+## {time.strftime('%H:%M')} · 池初始化
+
+- **操作**：`pool.py init` 生成标准池骨架（{lib_count} 个项目库{('，含样板库 ' + DEMO_NAME) if with_demo else ''}）
+- **结果**：根目录 6 个入口文件 + `_AI助手信息\\` 机制区 + 项目库骨架
+- **下一步**：`python pool.py newlib "{root}" "<项目名>"` 建第一个真实项目；`python pool.py serve "{root}"` 打开网页
+- **凭证检查**：本池不含任何凭证 ☑
+''', encoding='utf-8')
+
+    print(f'\n✓ 已生成标准池：{root}')
+    print(f'  模板来源：{tpl}')
+    print(f'  池名称：{name} ｜ 维护者：{owner} ｜ 项目库：{lib_count} 个')
+    print(f'  变量渲染：{touched} 个文件')
+
+    # 6) 记住池路径（工具侧 config.json）
+    cfg_p = DATA / 'config.json'
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding='utf-8')) if cfg_p.exists() else {}
+        if not cfg.get('pool'):
+            cfg['pool'] = str(root)
+            cfg.setdefault('port', 8765)
+            DATA.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+            print(f'  已记住池路径：{cfg_p}')
+    except Exception as e:  # 配置写不进去不影响池本身
+        print(f'  （配置未写入：{e}）')
+
+    # 7) 自检 + 下一步
+    try:
+        r = check_pool(root)
+        print(f'\n体检：{r["grades"]} ｜ 平均 {r["avg_score"]} 分')
+        for l in r['libraries']:
+            print(f'  · {l["name"]:<10} {l["grade"]:<6} {l["score"]} 分（{l["docs"]} 篇）')
+    except Exception as e:
+        print(f'（体检跳过：{e}）')
+
+    print('\n接下来三步：')
+    print(f'  1) python pool.py serve "{root}"          浏览器里看这个池')
+    print(f'  2) python pool.py newlib "{root}" "我的第一个项目"')
+    print(f'  3) 打开 {root / "开始使用.md"} 照着发给 AI')
+    return 0
+
+
+def cmd_doctor(args):
+    ok = True
+    print('\n=== 环境自检 ===')
+    v = sys.version_info
+    good = v >= (3, 10)
+    print(f'{"✓" if good else "✗"} Python {v.major}.{v.minor}.{v.micro}（需 ≥3.10）  {sys.executable}')
+    ok &= good
+
+    try:
+        c = sqlite3.connect(':memory:')
+        c.execute('CREATE VIRTUAL TABLE t USING fts5(x)')
+        c.close()
+        print('✓ SQLite FTS5 可用（全文检索依赖）')
+    except Exception as e:
+        print(f'✗ SQLite FTS5 不可用：{e}')
+        ok = False
+
+    for label, p in (('模板包 templates', TPL), ('备用模板包 kit', KIT),
+                     ('前端 web', HERE / 'web'), ('前端文件 app.js', HERE / 'web' / 'app.js')):
+        good = p.exists()
+        print(f'{"✓" if good else "✗"} {label}  {p}')
+        ok &= good
+
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        probe = DATA / '.write_test'
+        probe.write_text('ok', encoding='utf-8')
+        probe.unlink()
+        print(f'✓ 可写目录  {DATA}')
+    except Exception as e:
+        print(f'✗ 目录不可写：{DATA}（{e}）')
+        ok = False
+
+    cfg_p = DATA / 'config.json'
+    if cfg_p.exists():
+        try:
+            cfg = json.loads(cfg_p.read_text(encoding='utf-8'))
+            pool = cfg.get('pool', '')
+            good = bool(pool) and Path(pool).exists()
+            print(f'{"✓" if good else "!"} 配置池路径  {pool or "（未设置）"}')
+        except Exception as e:
+            print(f'! 配置文件解析失败：{e}')
+    else:
+        print('! 还没有 config.json（首次 init 或 serve 后自动生成）')
+
+    from app.backup import rclone
+    exe = rclone()
+    print(f'{"✓" if exe else "!"} rclone  {exe or "未安装（只影响云备份，不影响浏览/体检/打包）"}')
+
+    print('\n结论：' + ('环境就绪，可以 pool.py init / serve' if ok else '有阻塞项，先解决上面标 ✗ 的'))
+    return 0 if ok else 1
+
+
+def cmd_kit(args):
+    src = Path(args.pool)
+    KIT.mkdir(exist_ok=True)
+    items = ['README.md', '信息共享池规则.md', '通用建库提示词模板.md', '通用AI接手提示词模板.md', '_AI助手信息']
+    n = 0
+    for it in items:
+        p = src / it
+        if not p.exists():
+            print(f'  跳过（不存在）：{it}')
+            continue
+        dst = KIT / it
+        if p.is_dir():
+            shutil.copytree(p, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(p, dst)
+        n += 1
+    (KIT / 'kit.json').write_text(json.dumps(
+        {'snapshotAt': __import__('time').strftime('%Y-%m-%d %H:%M:%S'), 'from': str(src), 'items': n},
+        ensure_ascii=False, indent=1), encoding='utf-8')
+    print(f'模板包已更新：{KIT}（{n} 项）')
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='pool', description='AI 信息共享池工具')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p = sub.add_parser('serve', help='启动本地服务')
+    p.add_argument('pool')
+    p.add_argument('--port', type=int, default=8765)
+    p.add_argument('--no-browser', action='store_true', help='启动后不自动打开浏览器')
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser('check', help='规范体检')
+    p.add_argument('pool')
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser('export', help='导出项目库')
+    p.add_argument('pool')
+    p.add_argument('--libs', default='', help='库名，逗号分隔；留空=全部')
+    p.add_argument('-o', '--out', default='')
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser('import', help='导入项目包')
+    p.add_argument('pool')
+    p.add_argument('package')
+    p.add_argument('--strategy', default='incoming', choices=['incoming', 'skip', 'versioned'])
+    p.add_argument('--dry-run', action='store_true', help='只预检不写入')
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser('site', help='导出只读静态站')
+    p.add_argument('pool')
+    p.add_argument('-o', '--out', default='dist')
+    p.set_defaults(func=cmd_site)
+
+    p = sub.add_parser('newlib', help='新建项目库骨架')
+    p.add_argument('pool')
+    p.add_argument('name')
+    p.set_defaults(func=cmd_newlib)
+
+    p = sub.add_parser('init', help='从零初始化一个标准池（新手入口）')
+    p.add_argument('dir')
+    p.add_argument('--name', default='', help='池名称（默认取目录名）')
+    p.add_argument('--owner', default='', help='维护者名字（默认系统用户名）')
+    p.add_argument('--demo', dest='demo', action='store_true', help='放示例项目库')
+    p.add_argument('--no-demo', dest='demo', action='store_false', help='不放示例项目库')
+    p.add_argument('--yes', '-y', action='store_true', help='全部用默认值，不交互')
+    p.set_defaults(demo=None)
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser('doctor', help='环境自检（Python/FTS5/模板/写权限/rclone）')
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser('kit-snapshot', help='把当前池机制区固化为模板包')
+    p.add_argument('pool')
+    p.set_defaults(func=cmd_kit)
+
+    p = sub.add_parser('backup', help='云备份（rclone / Cloudflare R2）：init|push|pull|ls|check')
+    p.add_argument('rest', nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_backup)
+
+    args = ap.parse_args()
+    sys.exit(args.func(args))
+
+
+if __name__ == '__main__':
+    main()
