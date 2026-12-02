@@ -69,7 +69,7 @@ def parse_meta_header(text: str) -> dict:
         m = re.search(rf'{key}\*\*[：:]\s*([^｜|\n]+)', head)
         if m:
             meta[field] = m.group(1).strip(' *')
-    m = re.search(r'\*\*版本\*\*\*[：:]\s*(v[\d.]+)', head)
+    m = re.search(r'\*\*版本\*\*[：:]\s*(v[\d.]+)', head)
     if m:
         meta['version'] = m.group(1)
     return meta
@@ -291,7 +291,7 @@ def extract_timeline(root: Path) -> list[dict]:
             if not m:
                 continue
             d = m.group(1)
-            events.append({'date': f'{d[:4]}-{d[4:6]}-{d[6:]}', 'kind': '批次',
+            events.append({'date': f'{d[:4]}-{d[4:6]}-{d[6:]}', 'time': '', 'kind': '批次',
                            'lib': lib.name, 'title': f.stem.split('_')[-1] if '_' in f.stem else f.stem,
                            'path': f.relative_to(root).as_posix()})
     # 2) 工作留痕
@@ -304,7 +304,8 @@ def extract_timeline(root: Path) -> list[dict]:
                 m = RE_TIME_ENTRY.match(line.strip())
                 if m:
                     cur = f'{m.group(1)} {m.group(2)}'
-                    events.append({'date': date, 'kind': '留痕', 'lib': '机制区',
+                    hhmm = m.group(1).zfill(5)
+                    events.append({'date': date, 'time': hhmm, 'kind': '留痕', 'lib': '机制区',
                                    'title': cur, 'path': f.relative_to(root).as_posix()})
     # 3) 成果
     for lib in sorted(root.iterdir()):
@@ -317,8 +318,10 @@ def extract_timeline(root: Path) -> list[dict]:
                 continue
             st = f.stat()
             events.append({'date': time.strftime('%Y-%m-%d', time.localtime(st.st_mtime)),
+                           'time': time.strftime('%H:%M', time.localtime(st.st_mtime)),
                            'kind': '成果', 'lib': lib.name,
                            'title': first_heading(read_text(f), f.stem),
                            'path': f.relative_to(root).as_posix()})
-    events.sort(key=lambda e: (e['date'], e['kind']), reverse=True)
+    # 同一天内按时间倒序（最新在最上）；无具体时间的（批次）排在当天末尾
+    events.sort(key=lambda e: (e['date'], e.get('time', ''), e['kind']), reverse=True)
     return events
