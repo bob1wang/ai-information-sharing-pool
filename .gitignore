@@ -1,0 +1,17 @@
+# 运行时产物（不入库）
+data/
+dist/
+# 个人池快照（含个人路径，不入库；通用模板在 templates\）
+kit/
+# Python
+__pycache__/
+*.pyc
+# 系统 / Office 临时文件
+desktop.ini
+~$*
+*.tmp
+Thumbs.db
+# 快捷方式
+*.lnk
+# Git 冲突残留
+*.orig
