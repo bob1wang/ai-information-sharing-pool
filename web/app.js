@@ -517,17 +517,20 @@ function renderLib(a, lib) {
     </div>
   </div>
 
+  <div class="card" style="margin-top:16px">
+    <div class="card-h"><h3>最近改动</h3><span class="sub">这个库的"过程" · 点一篇在下方预览</span></div>
+    ${recent.map(d => `<div class="change-row" data-doc="${esc(d.path)}"><span class="lib" style="background:color-mix(in srgb,${lib.color} 12%,transparent);color:${lib.color}">${esc(d.secNo || '根')}</span><span class="t">${esc(d.title)}</span><span class="when">${rel(d.mtime)}</span></div>`).join('') || '<div class="faint">没有文档</div>'}
+  </div>
+
   <div class="split">
     <div class="card tree" id="tree">${treeHtml(lib)}</div>
     <div class="card reader" id="reader">
-      <div class="card-h"><h3>最近改动</h3><span class="sub">这个库的"过程"</span></div>
-      ${recent.map(d => `<div class="change-row" data-doc="${esc(d.path)}"><span class="lib" style="background:color-mix(in srgb,${lib.color} 12%,transparent);color:${lib.color}">${esc(d.secNo || '根')}</span><span class="t">${esc(d.title)}</span><span class="when">${rel(d.mtime)}</span></div>`).join('') || '<div class="faint">没有文档</div>'}
-      <div class="faint" style="font-size:12px;margin-top:14px">← 左侧点任一篇进入阅读；文档页右侧有大纲与阅读进度。</div>
+      <div class="empty" style="padding:80px 20px"><div class="big">在左侧目录树点一篇文档</div><p>正文会在这里直接预览；需要单独打开时，点右上角「去详情页」。</p></div>
     </div>
   </div>`;
   $('#view').innerHTML = html;
   bindTree(lib);
-  $$('.change-row').forEach(r => r.onclick = () => goDoc(r.dataset.doc));
+  $$('.change-row').forEach(r => r.onclick = () => { $$('#tree .tree-doc').forEach(d => d.classList.toggle('on', d.dataset.doc === r.dataset.doc)); previewDoc(r.dataset.doc); });
   $('#libExport').onclick = () => { location.href = 'api/export?libs=' + encodeURIComponent(lib.name); toast('正在打包 ' + lib.name); };
   $('#libAll').onclick = () => { location.hash = '#/overview'; };
   const ai = $('#libAI'); if (ai) ai.onclick = () => openAiEntry(lib);
@@ -590,9 +593,47 @@ function bindTree(lib) {
     const box = $(`#tree [data-docs="${b.dataset.sec}"]`);
     box.style.display = box.style.display === 'none' ? '' : 'none';
   });
-  $$('#tree .tree-doc').forEach(d => d.onclick = () => goDoc(d.dataset.doc));
+  $$('#tree .tree-doc').forEach(d => d.onclick = () => {
+    $$('#tree .tree-doc').forEach(x => x.classList.toggle('on', x === d));
+    previewDoc(d.dataset.doc);
+  });
   const cur = S.route.view === 'doc' ? S.route.path : '';
   if (cur) $$('#tree .tree-doc').forEach(d => d.classList.toggle('on', d.dataset.doc === cur));
+}
+
+/* 库页内联预览：右侧直接渲染正文，不跳转；「去详情页」才进独立文档页 */
+async function previewDoc(path) {
+  const box = $('#reader'); if (!box) return;
+  box.innerHTML = '<div class="loading"><span class="spinner"></span> 正在渲染文档…</div>';
+  let doc = null;
+  try { doc = await loadDocAny(path); } catch (e) { box.innerHTML = `<div class="empty"><div class="big">打不开这篇文档</div><p>${esc(e.message)}</p></div>`; return; }
+  if (!doc) { box.innerHTML = '<div class="empty"><div class="big">文档不存在</div></div>'; return; }
+  const toc = (doc.outline || []).filter(o => o.level >= 2 && o.level <= 4);
+  const hasToc = toc.length >= 3;
+  box.innerHTML = `
+    <div class="doc-head">
+      <div style="min-width:0">
+        <div class="p">${esc(path)}</div>
+        <h1>${esc(doc.title)}</h1>
+        <div class="doc-meta"><span>${fmtB(doc.bytes || 0)}</span><span>修改于 ${esc(doc.mtime || '—')}</span>${doc.meta && doc.meta['结构合规'] ? `<span>${esc(doc.meta['结构合规'])}</span>` : ''}</div>
+      </div>
+      <div style="margin-left:auto;display:flex;gap:8px;flex:0 0 auto">
+        ${S.static ? '' : `<button class="btn sm" id="pvCopy">复制路径</button>`}
+        <button class="btn sm primary" id="pvOpen">去详情页 ↗</button>
+      </div>
+    </div>
+    <div class="doc-grid ${hasToc ? 'with-toc' : ''}">
+      <article class="md" id="mdBody">${doc.html}</article>
+      ${hasToc ? `<aside class="toc"><div class="h">本页大纲</div>${toc.map(o => `<a href="javascript:void(0)" data-t="${esc(o.id)}" class="l${o.level}">${esc(o.text)}</a>`).join('')}</aside>` : ''}
+    </div>`;
+  $('#pvOpen', box).onclick = () => goDoc(path);
+  const cp = $('#pvCopy', box); if (cp) cp.onclick = () => { navigator.clipboard?.writeText(path); toast('已复制相对路径'); };
+  $$('.toc a', box).forEach(a => a.onclick = () => {
+    const el = document.getElementById(a.dataset.t);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  observeToc();
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function goDoc(path) { location.hash = '#/doc/' + encodeURIComponent(path); }
