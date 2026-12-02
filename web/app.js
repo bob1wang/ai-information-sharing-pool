@@ -709,7 +709,7 @@ async function renderTimeline() {
     try { S.timeline = S.static ? (await loadScript('data/timeline.js'), window.TIMELINE) : await api('api/timeline'); }
     catch (e) { $('#view').innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`; return; }
   }
-  const evs = (S.timeline || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const evs = (S.timeline || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.time || '').localeCompare(String(a.time || '')));
   const kinds = Array.from(new Set(evs.map(e => e.kind || '记录')));
   const cur = S.tlKind || '全部';
   const list = evs.filter(e => cur === '全部' || (e.kind || '记录') === cur);
