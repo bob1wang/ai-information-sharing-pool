@@ -752,6 +752,15 @@ def _sim(a: str, b: str) -> float:
     return len(A & B) / max(len(A | B), 1)
 
 
+def _md_corpus(pool, lib: str, max_files: int = 400) -> str:
+    """把库内 MD 拼成一段语料，供"DB 还没投影"时给片段计数用（真源在 MD，不在 DB）。"""
+    root = lib_path(pool, lib)
+    parts = []
+    for f in sorted(_md_files(root))[:max_files]:
+        parts.append(f.read_text(encoding='utf-8', errors='replace'))
+    return '\n'.join(parts)
+
+
 def _extract_terms(pool, lib: str, q: str, extra: list[str]) -> list[str]:
     """不引分词库：拿问句的所有 2–6 字片段去库里数出现次数。
 
@@ -761,28 +770,51 @@ def _extract_terms(pool, lib: str, q: str, extra: list[str]) -> list[str]:
     c = connect(pool, lib)
     blob = ' '.join(((r[0] or '') + ' ' + (r[1] or '')) for r in
                     c.execute("SELECT statement,quotes FROM fact WHERE lib=?", (lib,)))
+    n_fact = c.execute("SELECT COUNT(*) FROM fact WHERE lib=?", (lib,)).fetchone()[0]
     c.close()
     b = strip_md(norm(blob))
+    if not n_fact:
+        # P35：没有 fact 就没有语料，片段计数恒为 0，一个词都抽不出来 → 全文兜底必然打空，
+        # 明明原文里有答案也只能报 L0-空库。这里改用 MD（真源）当计数语料；
+        # 只影响"一条都没投影"的库，已 seed 的库行为不变。
+        b = strip_md(norm(_md_corpus(pool, lib)))
     qs = re.sub(r'[\s,，。？?！!、；;：:（）()\[\]「」“”"\'’]', '', q or '')
+    empty_mode = not n_fact          # 空库用 MD 语料，词频尺度完全不同，规则要单独一套
+    # 英文/型号按整词走（StockCount、MES），不要再切成「ou」「nt」这种 2 字噪声
+    ascii_words = [w for w in re.findall(r'[A-Za-z][A-Za-z0-9_.\-]{2,}', q or '')]
+    # 端口/编号这类 ≥3 位数字也是强信号（「还留 8600 吗」），纯数字片段走不了 CJK 计数那套，
+    # 只把 3 位以上的收进来，避免「80」「2026」这种年份/常见数把噪声带进来
+    num_words = [w for w in re.findall(r'\d{3,}', q or '')]
     cands = []
     for n in range(min(6, len(qs)), 1, -1):
         for i in range(len(qs) - n + 1):
             frag = qs[i:i + n]
             if frag in STOPW or len(frag) < 2:
                 continue
+            if re.fullmatch(r'[\x00-\x7f]+', frag):
+                continue
             cnt = b.count(frag)
+            if empty_mode and cnt < 2:
+                continue      # 大语料里只出现一次的片段，基本是跨词切出来的噪声（「手的」「口是」）
             if cnt:
                 cands.append((n, frag, cnt))
-    cands.sort(key=lambda x: (-x[0], x[2]))
+    if empty_mode:
+        # 空库按「词频 × 长度」排序：专有名词在语料里会重复出现，跨词噪声不会
+        cands.sort(key=lambda x: (-(x[2] * (x[0] - 1)), -x[2], -x[0]))
+    else:
+        cands.sort(key=lambda x: (-x[0], x[2]))
     terms, seen = [], set()
-    for w in extra:
+    for w in extra + ascii_words + num_words:
         if w and w not in seen:
             seen.add(w)
             terms.append(w)
     for n, frag, cnt in cands:
         if frag in seen:
             continue
-        if n == 2 and cnt >= 5:
+        # 旧规则：DB 语料里出现 ≥5 次的 2 字词当虚词弃用（P17）。
+        # 空库模式例外：此时语料是 MD 全文，词频尺度完全不同，高频 2 字词可能正是主题词
+        # （「迁移」「推送」），丢了就整句空手；噪声靠"只出现 1 次就跳过"那条挡。
+        if n == 2 and cnt >= 5 and not empty_mode:
             continue
         seen.add(frag)
         terms.append(frag)
@@ -944,38 +976,51 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
 
     # 3) 全文兜底（只有库内没答案时才读盘）
     if not res['answers']:
-        docs = []
+        docs, n_md_total = [], 0
         for f in sorted(root.rglob('*.md')):
             rel = f.relative_to(root)
             if any(p in SKIP_DIRS or p.startswith('.') for p in rel.parts):
                 continue
+            n_md_total += 1
+            # 索引类文档（00_/README）是导航不是内容，几乎命中所有词，参与排序会把真原文挤下去
+            if (rel.parts and rel.parts[0].startswith('00_')) or rel.name.lower() == 'readme.md':
+                continue
             docs.append((rel.as_posix(), f.read_text(encoding='utf-8', errors='replace')))
         ranked = []
         for rel, txt in docs:
-            n = sum(1 for t in terms if t in txt)
-            if n:
-                ranked.append((n, rel, txt))
-        ranked.sort(key=lambda x: (-x[0], x[1]))
-        res['nearest'] = [{'doc': rel, 'hits': n} for n, rel, _ in ranked[:3]]
+            present = [t for t in terms if t in txt]
+            if present:
+                # 先看命中几个词（≥2 才算线索），再看在这篇里出现了多少次（密度高的才是正文）
+                ranked.append((len(present), sum(txt.count(t) for t in present), rel, txt))
+        ranked.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        res['nearest'] = [{'doc': rel, 'hits': n} for n, _, rel, _ in ranked[:3]]
         if ranked and ranked[0][0] >= 2:
-            n, rel, txt = ranked[0]
+            n, _, rel, txt = ranked[0]
             lines = txt.splitlines()
             best_i, best_n = 0, -1
             for i, ln in enumerate(lines):
                 k = sum(1 for t in terms if t in ln)
-                if k > best_n:
-                    best_i, best_n = i, k
+                # 同分时选更长的那行：`|---|` 这种表格分隔线命中词多但没有信息
+                score = k * 100 + min(len(ln), 100)
+                if score > best_n:
+                    best_i, best_n = i, score
             a, b = max(0, best_i - 1), min(len(lines), best_i + 2)
             res['layer'] = 'L3-全文兜底'
             res['fallback'] = '\n'.join(lines[a:b]).strip()[:800]
-            res['note'] = f'DB 无条目，读原文定位到 {rel}（命中 {n} 个词）'
+            res['note'] = (('本库还没投影（fact=0），此答来自 MD 原文；' if n_fact == 0 else '')
+                           + f'定位到 {rel}（命中 {n} 个词）')
         else:
             if n_fact == 0 and n_metric == 0:
                 # 空库的 L0 与"原文确实没有"的 L0 长得一样，AI 接手时最容易误判（P31）
                 res['layer'] = 'L0-空库'
                 res['empty_lib'] = True
-                res['note'] = (f'⚠️ 这个库还没迁数据（fact=0 / metric=0 / alias={n_alias}），'
-                               '不代表原文里没有。先按规范补 seed，再来问。')
+                if docs:
+                    res['note'] = (f'⚠️ 这个库还没投影（fact=0 / metric=0），但原文有 {n_md_total} 篇。'
+                                   '本次按关键词粗查 MD 没命中，不等于原文里没有：'
+                                   '让 AI 先跑 db sync（或 db batch）把结论投影进 DB，再问一次。')
+                else:
+                    res['note'] = ('⚠️ 这个库还没有内容（MD 0 篇 / fact=0）：'
+                                   '先把原文贴进库，再谈查证。')
             else:
                 res['layer'] = 'L0-无记录'
                 res['note'] = '三层都没找到，必须如实说“库里没有”，并交代查过的词'
@@ -1198,6 +1243,144 @@ def gap(pool, lib: str, q: str, why: str = '', hint: str = '', priority: str = '
     return {'id': rid, 'action': 'insert', 'code': code}
 
 
+# ---------------------------------------------------------------- 标记块投影（db sync）
+# 写法：在 MD 正文里紧贴结论段包一对注释标签（渲染后不可见，不影响阅读）
+#   <!-- fact topic=数据库迁移 claim_type=事实 trust=T1 -->
+#   SQL Server 迁移分三步：建库、导表结构、校验行数。
+#   <!-- /fact -->
+#   <!-- metric topic=运行参数 name=调度器轮询间隔 value=20 unit=s method=原文直读 -->
+#   调度器每 20 秒轮询一次。
+#   <!-- /metric -->
+# 为什么用标记块：投影变成"写文档的同一步"，不靠 AI 事后想起、也不靠人补命令；
+# 块内正文就是原文，D8 天然满足；块外内容不投影，宁可漏也不编。
+
+TAG_OPEN = re.compile(r'^<!--\s*(fact|metric)\s*(.*?)\s*-->$')
+TAG_CLOSE = re.compile(r'^<!--\s*/\s*(fact|metric)\s*-->$')
+_head_re = re.compile(r'^(#{1,6})\s*(.+)$')
+
+
+def mark_attrs(s: str) -> dict:
+    """解析标签里的 key=value（支持 "带空格的值"）。"""
+    out = {}
+    for m in re.finditer(r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("(?:[^"]*)"|\'(?:[^\']*)\'|[^\s]+)', s or ''):
+        out[m.group(1)] = m.group(2).strip('\'"')
+    return out
+
+
+def scan_marks(pool, lib: str) -> list[dict]:
+    """扫全库 MD 里的 fact/metric 标记块。返回带 source + 最近标题（anchor）的待投影条目。"""
+    root = lib_path(pool, lib)
+    out = []
+    for f in _md_files(root):
+        rel = f.relative_to(root).as_posix()
+        lines = f.read_text(encoding='utf-8', errors='replace').splitlines()
+        head, i = '', 0
+        fence = None      # (字符, 个数)：正在围栏里；只有同字符且个数≥开启时的才闭合（4 反引号包 3 反引号）
+        while i < len(lines):
+            s = lines[i].strip()
+            fm = re.match(r'(`{3,}|~{3,})$', s) or re.match(r'(`{3,}|~{3,})\s*\S', s)
+            if fm:
+                ch, ln = fm.group(1)[0], len(fm.group(1))
+                if fence is None:
+                    # 代码围栏里的标记块是"示例"（00-7 提示词里要教怎么标），不是真结论：
+                    # 不跳过的话每刷一次提示词都会凭空多出几个待投影块（G-16 假阳性）
+                    fence = (ch, ln)
+                elif ch == fence[0] and ln >= fence[1]:
+                    fence = None
+                i += 1
+                continue
+            if fence:
+                i += 1
+                continue
+            m = _head_re.match(s)
+            if m:
+                head = m.group(2).strip()[:60]
+                i += 1
+                continue
+            mo = TAG_OPEN.match(s)
+            if not mo:
+                i += 1
+                continue
+            table, attrs = mo.group(1), mark_attrs(mo.group(2))
+            body, j, closed = [], i + 1, False
+            while j < len(lines):
+                if TAG_CLOSE.match(lines[j].strip()):
+                    closed = True
+                    break
+                body.append(lines[j])
+                j += 1
+            text = norm('\n'.join(body))
+            if closed and text:
+                out.append({'table': table, 'attrs': attrs, 'statement': text,
+                            'source': rel, 'anchor': head, 'line': i + 1})
+            i = j + 1 if closed else i + 1
+    return out
+
+
+def sync(pool, lib: str, dry_run: bool = False, limit: int = 0, actor: str = 'AI·sync') -> dict:
+    """把 MD 里的标记块投影进 DB。幂等：同一条已存在就跳过，不重复插、也不误 bump。"""
+    marks = scan_marks(pool, lib)
+    if limit:
+        marks = marks[:limit]
+    c = connect(pool, lib)
+    live_fact = {r[0]: r[1] for r in c.execute(
+        "SELECT statement,id FROM fact WHERE lib=? AND status='有效'", (lib,))}
+    live_met = {(r[0], r[1]): r[2] for r in c.execute(
+        'SELECT statement,name,id FROM metric WHERE lib=?', (lib,))}
+    c.close()
+
+    ok, skip, fail = [], [], []
+    for mk in marks:
+        a = dict(mk['attrs'])
+        if 'table' in a:
+            a.pop('table')
+        kw = {k: v for k, v in a.items()}
+        kw['statement'] = mk['statement']
+        kw['source'] = mk['source']
+        kw['anchor'] = kw.get('anchor') or mk['anchor']
+        kw['actor'] = actor
+        if mk['table'] == 'metric' and kw.get('value') not in (None, ''):
+            try:
+                kw['value'] = float(kw['value'])
+            except ValueError:
+                fail.append({'line': mk['line'], 'source': mk['source'],
+                             'msg': f'value 不是数字：{kw["value"]}'})
+                continue
+        if mk['table'] == 'fact':
+            done = kw['statement'] in live_fact
+        else:
+            done = (kw['statement'], kw.get('name') or kw.get('topic') or '') in live_met
+        if done:
+            skip.append({'line': mk['line'], 'source': mk['source']})
+            continue
+        try:
+            if dry_run:
+                _validate(pool, lib, mk['table'], kw)
+                ok.append({'line': mk['line'], 'source': mk['source'], 'table': mk['table'],
+                           'id': None, 'action': 'precheck'})
+            else:
+                res = add(pool, lib, mk['table'], **kw)
+                ok.append({'line': mk['line'], 'source': mk['source'], 'table': mk['table'],
+                           'id': res['id'], 'action': res.get('action', 'insert')})
+        except SystemExit as e:
+            fail.append({'line': mk['line'], 'source': mk['source'], 'msg': str(e).strip()})
+        except Exception as e:
+            fail.append({'line': mk['line'], 'source': mk['source'], 'msg': f'{type(e).__name__}: {e}'})
+
+    ins = [x for x in ok if x.get('action') == 'insert']
+    if ins and not dry_run:
+        c = connect(pool, lib)
+        c.execute('INSERT INTO event(lib,kind,summary,detail,source_path,evidence_path,created_at,day,actor) '
+                  'VALUES(?,?,?,?,?,?,?,?,?)',
+                  (lib, '回写', f'标记块投影 {len(ins)} 条（write-with-mark）',
+                   '新增：' + '、'.join(f'#{x["id"]}' for x in ins), '（见各条 source_path）', '',
+                   _now(), _today(), actor))
+        c.commit()
+        c.close()
+    return {'lib': lib, 'total': len(marks), 'ok': ok, 'skip': skip, 'fail': fail,
+            'dry_run': dry_run}
+
+
 # ---------------------------------------------------------------- check
 def _md_files(p: Path) -> list[Path]:
     return [f for f in p.rglob('*.md') if not any(x in SKIP_DIRS for x in f.relative_to(p).parts)]
@@ -1309,6 +1492,24 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
     sv = _meta_get(c, 'schema_version', '')
     if sv != SCHEMA_VERSION:
         add(('G-11', '不合格', f'schema_version={sv or "缺失"}，工具版本={SCHEMA_VERSION}'))
+
+    # 标记块未投影：写进了 MD 却没进 DB，ask 永远命中不到（P36）
+    marks = scan_marks(pool, lib)
+    if marks:
+        live_st = {f['statement'] for f in facts if f['status'] == '有效'}
+        met_st = {(m['statement'], m['name']) for m in metrics}
+        pend = []
+        for mk in marks:
+            if mk['table'] == 'fact':
+                if mk['statement'] not in live_st:
+                    pend.append(mk)
+            else:
+                key = (mk['statement'], mk['attrs'].get('name') or mk['attrs'].get('topic') or '')
+                if key not in met_st:
+                    pend.append(mk)
+        if pend:
+            add(('G-16', '需补正',
+                 f'有 {len(pend)} 个标记块还没投影（首个：{pend[0]["source"]}:{pend[0]["line"]}）——跑 db sync'))
 
     # 留痕 / event 对照
     logf = Path(pool).resolve() / '_AI助手信息' / '工作留痕' / f'{day}.md'

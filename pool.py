@@ -676,6 +676,21 @@ def cmd_db(args):
             print(f'✓ 已登记缺口 {r["code"]}（todo#{r["id"]}）——这是欠账，不是答案')
         return 0
 
+    if sub == 'sync':
+        r = dbmod.sync(args.pool, lib, dry_run=args.dry_run, actor=args.actor or 'AI·sync')
+        head = '试运行（不写库）' if r['dry_run'] else '投影'
+        print(f'\n标记块{head} · {lib} ｜ 共 {r["total"]} 块 ｜ 新写入 {len([x for x in r["ok"] if x.get("action") == "insert"])}'
+              f' ｜ 已存在 {len(r["skip"])} ｜ 失败 {len(r["fail"])}')
+        for x in r['ok']:
+            tag = 'D8 通过' if r['dry_run'] else f'{x.get("table") or ""}#{x["id"]} {x["action"]}'
+            print(f'  ✓ {x["source"]}:{x["line"]}  {tag}')
+        for x in r['fail']:
+            print(f'  ✗ {x["source"]}:{x["line"]}  {x["msg"]}')
+        if r['fail']:
+            print('  块内正文必须能在同一篇 MD 里原样找到；改原文，不要改语句去迁就。')
+            return 1
+        return 0
+
     if sub == 'ask':
         if not args.q:
             print('✗ 需要 --q "问题"')
@@ -867,8 +882,8 @@ def main():
     p.add_argument('pool')
     p.set_defaults(func=cmd_kit)
 
-    p = sub.add_parser('db', help='每库微型数据库：init|add|query|ask|brief|peek|check|index|export|supersede|retopic')
-    p.add_argument('dbcmd', help='init / add / query / check / index / export / supersede / retopic')
+    p = sub.add_parser('db', help='每库微型数据库：init|add|query|ask|brief|peek|check|index|export|sync|supersede|retopic')
+    p.add_argument('dbcmd', help='init / add / query / ask / brief / peek / check / index / export / sync / supersede / retopic')
     p.add_argument('pool')
     p.add_argument('--lib', default='', help='库名，逗号分隔（check 可多库）')
     p.add_argument('--all', action='store_true', help='init 时覆盖全部项目库')
@@ -915,7 +930,7 @@ def main():
     p.add_argument('--why', dest='note', default='', help='gap 缺的是什么')
     p.add_argument('--file', default='', help='batch 的清单文件（TSV/CSV）')
     p.add_argument('--max', type=int, default=12, help='batch 单次条数上限（默认 12）')
-    p.add_argument('--dry-run', dest='dry_run', action='store_true', help='batch 只校验不写库')
+    p.add_argument('--dry-run', dest='dry_run', action='store_true', help='batch / sync 只校验不写库')
     p.add_argument('--spoken', default='', help='alias 的口语词')
     p.add_argument('--canon', default='', help='alias 的库内词')
     p.add_argument('--list', action='store_true', help='alias --list 列出现有别名')

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import time
 from pathlib import Path
 
@@ -102,6 +103,27 @@ def count_sxx(text: str) -> int:
     return len(set(re.findall(r'\[S\d{1,3}\]', text)))
 
 
+def _db_counts(lib_dir: Path) -> dict:
+    """读 `_db/<库名>.db` 的条目数（只读）。前端靠它区分「有文档」和「有可检索的索引」。"""
+    out = {'fact': 0, 'metric': 0, 'todo': 0, 'alias': 0, 'ready': False}
+    p = lib_dir / '_db' / f'{lib_dir.name}.db'
+    if not p.is_file():
+        return out
+    out['ready'] = True
+    try:
+        c = sqlite3.connect(f'file:{p.as_posix()}?mode=ro', uri=True)
+        for k in ('fact', 'metric', 'todo', 'alias'):
+            try:
+                out[k] = c.execute(f'SELECT COUNT(*) FROM {k} WHERE lib=?',
+                                   (lib_dir.name,)).fetchone()[0]
+            except sqlite3.Error:
+                out[k] = 0
+        c.close()
+    except sqlite3.Error:
+        pass
+    return out
+
+
 def scan_library(lib_dir: Path, root: Path) -> dict:
     docs = []
     total_bytes = 0
@@ -164,6 +186,7 @@ def scan_library(lib_dir: Path, root: Path) -> dict:
         'readme': readme.relative_to(root).as_posix() if readme.exists() else '',
         'sections': sections,
         'sxx_docs': sum(1 for d in docs if d['sxx']),
+        'db': _db_counts(lib_dir),
     }
 
 

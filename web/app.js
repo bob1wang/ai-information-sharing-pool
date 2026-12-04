@@ -222,6 +222,9 @@ function renderChrome() {
     <div class="lib-row" data-lib="${esc(l.name)}">
       <i class="dot" style="background:${l.color}"></i>
       <span class="nm">${esc(l.name)}</span>
+      ${l.db && l.db.fact
+        ? `<span class="lib-db" title="库内可检索条目：fact ${fmtN(l.db.fact)} / metric ${fmtN(l.db.metric)}">${fmtN(l.db.fact)}</span>`
+        : (l.doc_count >= 5 ? `<span class="lib-db warn" title="有文档但还没投影：提问会退到 MD 兜底">空</span>` : '')}
       <span class="n tnum">${l.doc_count}</span>
     </div>`).join('') || '<div class="faint" style="padding:10px;font-size:12px">还没有项目库</div>';
   $$('.lib-row').forEach(r => r.onclick = () => { location.hash = '#/lib/' + encodeURIComponent(r.dataset.lib); });
@@ -295,6 +298,9 @@ function renderOverview(a) {
   const g = a.grades;
   const legend = [['合规', g['合规'] || 0, '#10b981'], ['声明式合规', g['声明式合规'] || 0, '#f59e0b'], ['待整改', g['待整改'] || 0, '#ef4444']];
   const scans = pool.scanned_at || '';
+  const dbFact = a.libs.reduce((s, l) => s + ((l.db && l.db.fact) || 0), 0);
+  const dbMetric = a.libs.reduce((s, l) => s + ((l.db && l.db.metric) || 0), 0);
+  const noIdx = a.libs.filter(l => l.doc_count >= 5 && !(l.db && l.db.fact)).length;
 
   $('#view').innerHTML = `
   <div class="hero">
@@ -305,6 +311,7 @@ function renderOverview(a) {
       <div class="hero-tags">
         ${legend.map(([k, n, c]) => `<span class="pill" style="background:color-mix(in srgb,${c} 12%,transparent);color:${c}">${k} <b>${n}</b></span>`).join('')}
         <span class="pill info">平均 ${a.avg} 分</span>
+        ${noIdx ? `<span class="pill warn" title="有文档但 fact=0：ask 会退到 MD 兜底，回答质量靠原文关键词">未投影 <b>${noIdx}</b></span>` : ''}
       </div>
       <div class="hero-cta">
         <button class="btn primary" onclick="location.hash='#/timeline'">看进展时间线</button>
@@ -329,6 +336,7 @@ function renderOverview(a) {
     <div class="stat"><div class="k">文档总数</div><div class="v tnum">${fmtN(totalDocs)}<small>篇</small></div><div class="faint" style="font-size:11.5px;margin-top:4px">${pool.totals?.mb || 0} MB 沉淀</div></div>
     <div class="stat"><div class="k">近 30 天有改动</div><div class="v tnum">${Object.keys(a.byDate).filter(k => (Date.now() - new Date(k).getTime()) < 30 * 864e5).length}<small>天</small></div><div class="faint" style="font-size:11.5px;margin-top:4px">共 ${heat.cells.slice(-30).reduce((s, c) => s + c.c, 0)} 篇次编辑</div></div>
     <div class="stat"><div class="k">溯源覆盖率</div><div class="v tnum">${Math.round(a.allDocs.filter(d => d.sxx).length / Math.max(1, totalDocs) * 100)}<small>%</small></div><div class="faint" style="font-size:11.5px;margin-top:4px">${a.allDocs.filter(d => d.sxx).length} 篇挂了 [Sxx]</div></div>
+    <div class="stat"><div class="k">库内条目</div><div class="v tnum">${fmtN(dbFact)}<small>条</small></div><div class="stat-sub">${noIdx ? `${noIdx} 库无索引` : '全部已建索引'} · ${fmtN(dbMetric)} 数值</div></div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -350,10 +358,13 @@ function renderOverview(a) {
               <div class="nm">${esc(l.name)}</div>
               <div class="faint" style="font-size:11.5px">${esc((l.meta && (l.meta['版本'] || '')) || '未标版本')} · 最近 ${l.lastMtime ? rel(l.lastMtime) : '—'}</div>
             </div>
-            <span class="pill ${gradeKind(l.grade)}" style="margin-left:auto">${esc(l.grade || '未评级')}</span>
+            <div style="margin-left:auto;display:flex;gap:6px;align-items:center">
+              ${(l.doc_count >= 5 && !(l.db && l.db.fact)) ? '<span class="pill warn" title="有文档但 fact=0：ask 会退到 MD 兜底，回答质量靠原文关键词">未投影</span>' : ''}
+              <span class="pill ${gradeKind(l.grade)}">${esc(l.grade || '未评级')}</span>
+            </div>
           </div>
           <div class="desc">${esc(l.intro || '（这个库还没写一句话说明）')}</div>
-          <div class="meta"><span><b>${l.doc_count}</b> 篇</span><span><b>${fmtB(l.bytes)}</b></span><span>溯源 <b>${l.sxxRate}%</b></span><span><b>${(l.sections || []).length}</b> 个目录</span></div>
+          <div class="meta"><span><b>${l.doc_count}</b> 篇</span><span>条目 <b>${fmtN((l.db && l.db.fact) || 0)}</b></span><span>数值 <b>${fmtN((l.db && l.db.metric) || 0)}</b></span><span>溯源 <b>${l.sxxRate}%</b></span></div>
           ${sparkline(a.byDate, l.name, a.docs ? a.docs : a.allDocs)}
         </div>`).join('')}
     </div>
@@ -493,6 +504,9 @@ function renderLib(a, lib) {
         <span class="pill">溯源 ${lib.sxxRate}%</span>
         <span class="pill">${secs.length} 个目录</span>
         <span class="pill">最近 ${lib.lastMtime ? rel(lib.lastMtime) : '—'}</span>
+        ${lib.db && (lib.db.fact || lib.db.metric)
+          ? `<span class="pill ok" title="db ask 能直接命中的条目">已投影 ${fmtN(lib.db.fact)} 条 · ${fmtN(lib.db.metric)} 个数值</span>`
+          : (lib.doc_count >= 5 ? `<span class="pill warn" title="有文档但 fact=0：提问会退到 MD 关键词兜底，先跑 db sync">未投影 · 只能 MD 兜底</span>` : '')}
         ${lib.meta && lib.meta['版本'] ? `<span class="pill info">${esc(lib.meta['版本'])}</span>` : ''}
       </div>
       <div class="hero-cta">
