@@ -1016,6 +1016,35 @@ def index_docs(pool, lib: str) -> dict:
     return {'lib': lib, 'docs': n}
 
 
+# ---------------------------------------------------------------- brief：开工自检（一句话证明"我真的查了库"）
+def brief(pool, lib: str, recent: int = 5) -> dict:
+    """打印库的体量与形状，供接手 AI 作第一跳；输出第二行是可被用户核对的执行证据。"""
+    p = lib_path(pool, lib)
+    docs = _md_files(p) if p.exists() else []
+    chars = sum(f.stat().st_size for f in docs)
+    out = {'lib': lib, 'root': str(p), 'docs': len(docs), 'chars': chars,
+           'counts': {}, 'recent': [], 'db_exist': (p / '_db' / f'{lib}.db').exists()}
+    if not out['db_exist']:
+        return out
+    c = connect(pool, lib)
+    for t in ('fact', 'metric', 'alias', 'todo', 'event', 'artifact', 'contradiction'):
+        try:
+            out['counts'][t] = c.execute(f'SELECT COUNT(*) FROM {t} WHERE lib=?', (lib,)).fetchone()[0]
+        except sqlite3.Error:
+            out['counts'][t] = 0
+    try:
+        for r in c.execute("SELECT id,topic,statement,source_path,anchor FROM fact "
+                           "WHERE lib=? AND status='有效' ORDER BY id DESC LIMIT ?",
+                           (lib, recent)).fetchall():
+            out['recent'].append({'id': r['id'], 'topic': r['topic'],
+                                  'statement': (r['statement'] or '')[:90],
+                                  'source': r['source_path'], 'anchor': r['anchor']})
+    except sqlite3.Error:
+        pass
+    c.close()
+    return out
+
+
 # ---------------------------------------------------------------- check
 def _md_files(p: Path) -> list[Path]:
     return [f for f in p.rglob('*.md') if not any(x in SKIP_DIRS for x in f.relative_to(p).parts)]

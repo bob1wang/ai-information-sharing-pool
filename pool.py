@@ -608,6 +608,35 @@ def cmd_db(args):
         print(r['text'])
         return 0
 
+    if sub == 'brief':
+        r = dbmod.brief(args.pool, lib, recent=args.limit if args.limit < 10 else 5)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=1))
+            return 0
+        cnt = r['counts']
+        print(f'\n【开工自检 · {lib}】')
+        if not r['db_exist']:
+            print(f'库：{r["root"]}　｜　体量：{r["docs"]} 篇 MD / {r["chars"]:,} 字符　｜　DB：**尚未建立**')
+            print('→ 这个库还没迁数据。先说"库未迁移"，不要当成"项目没做"。')
+            return 0
+        print(f'库：{r["root"]}　｜　体量：{r["docs"]} 篇 MD / {r["chars"]:,} 字符　｜　'
+              f'DB：fact {cnt.get("fact", 0)} / metric {cnt.get("metric", 0)} / '
+              f'alias {cnt.get("alias", 0)} / todo {cnt.get("todo", 0)}')
+        if cnt.get('fact', 0) == 0 and cnt.get('metric', 0) == 0:
+            print('⚠️ 库是空的：问什么都只能答"库未迁移"，不代表原文里没有。')
+        if r['recent']:
+            print('最近几条（说明库里有什么样的结论）：')
+            for x in r['recent']:
+                print(f'  · fact#{x["id"]} [{x["topic"]}] {x["statement"]}')
+                print(f'    出处：{x["source"]}#{x["anchor"] or "—"}')
+        print('【照做清单】')
+        print('  1) 查信息先 db ask；命中后回原文核对，别一上来全文读')
+        print('  2) 每条结论末尾写（出处：文件#节号），写不出就不许写结论')
+        print('  3) 查不到要分清「库里没有」（L0-无记录）和「库未迁移」（L0-空库）')
+        print('  4) 写库只能 db add；改完必须回写 MD；交付前跑 db check')
+        print('把上面"体量"那一行原样贴给用户——这是你跑过自检的证据。')
+        return 0
+
     if sub == 'ask':
         if not args.q:
             print('✗ 需要 --q "问题"')
@@ -799,7 +828,7 @@ def main():
     p.add_argument('pool')
     p.set_defaults(func=cmd_kit)
 
-    p = sub.add_parser('db', help='每库微型数据库：init|add|query|check|index|export|supersede|retopic')
+    p = sub.add_parser('db', help='每库微型数据库：init|add|query|ask|brief|peek|check|index|export|supersede|retopic')
     p.add_argument('dbcmd', help='init / add / query / check / index / export / supersede / retopic')
     p.add_argument('pool')
     p.add_argument('--lib', default='', help='库名，逗号分隔（check 可多库）')
