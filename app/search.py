@@ -12,7 +12,7 @@ from .scan import read_text
 
 CJK = re.compile(r'[\u4e00-\u9fff]+')
 WORD = re.compile(r'[A-Za-z0-9_]+')
-SKIP = {'.git', 'node_modules', '__pycache__', '.venv'}
+SKIP = {'.git', 'node_modules', '__pycache__', '_db', '.venv'}
 
 
 def tokens(text: str) -> str:

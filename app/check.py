@@ -12,7 +12,7 @@ STD_DIRS = ['01_整体架构', '02_模块关系', '03_实施过程', '04_关键�
             '06_解决方案', '07_优化调整', '08_效果与验证', '09_运维SOP', '10_原始资料', '11_项目成果']
 REQ = ['00-1', '00-2', '00-3', '00-4', '00-5']
 META_KEYS = ['同步目标', '标注规则', '编造禁令', '入口']
-SKIP = {'.git', 'node_modules', '__pycache__'}
+SKIP = {'.git', 'node_modules', '__pycache__', '_db'}
 
 
 def check_library(lib: Path) -> dict:

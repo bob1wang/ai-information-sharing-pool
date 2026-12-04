@@ -13,7 +13,7 @@ import re
 import time
 from pathlib import Path
 
-SKIP = {'.git', 'node_modules', '__pycache__', 'old'}
+SKIP = {'.git', 'node_modules', '__pycache__', '_db', 'old'}
 MARK = '<!-- generated-by: pool.py aientry -->'
 FILE = '00-7_AI接手提示词.md'
 STD_LABEL = {
@@ -154,10 +154,39 @@ def _auto_notes(lib: Path) -> list[str]:
     return notes
 
 
+def _note_key(line: str) -> str | None:
+    if '00-4' in line and '待补充' in line:
+        return 'todo04'
+    if '证据原件区' in line:
+        return 'evidence'
+    if '00-5' in line and ('没有' in line or '缺' in line):
+        return 'no05'
+    if '[Sxx]' in line or 'Sxx' in line:
+        return 'sxx'
+    return None
+
+
+def _dedupe_notes(notes: list[str]) -> list[str]:
+    """同一条经验只留一条（按行去重，后来的覆盖先来的）。防「00-4 计数行」叠成两行。"""
+    lines = []
+    for n in notes:
+        lines += [l for l in str(n).split('\n') if l.strip()]
+    kept, keys = [], []
+    for l in reversed(lines):          # 倒序遍历 = 新的优先
+        k = _note_key(l)
+        if k and k in keys:
+            continue
+        if k:
+            keys.append(k)
+        kept.append(l)
+    return list(reversed(kept))
+
+
 def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order: list[str] | None = None) -> str:
     today = time.strftime('%Y-%m-%d')
     order = order or _order(lib)
     order_s = '\n'.join(f'  {i + 1}. {x}' for i, x in enumerate(order))
+    notes = _dedupe_notes(notes)
     notes_s = '\n'.join(x if x.lstrip().startswith(('-', '*')) else f'- {x}' for x in notes) or '- （暂无）'
     return f'''你是「{lib.name}」项目的 AI。该项目的历史资料已经结构化归档，你的工作是接手并继续推进，同时**维护这个资料库本身**。
 
@@ -181,6 +210,14 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
 - 更新 ≠ 抹除：旧值保留、加注"更正于 <日期>"，再写新值；
 - 回写后用锚点 grep 复核，确认无旧值残留；
 - 证据原件区（`10_原始资料` 及本库标注为证据的目录）一律禁改。
+
+【双载体规矩（2026-12-04 起，强制）】
+- 本库正文写 MD；能从 MD 逐字摘出的原子条目，投影到本库 `_db\\{lib.name}.db`。DB 是切片，不是第二正文。
+- 什么该写、写哪里、什么时候不写，一律查 `_AI助手信息\\规范\\信息回写标准_v1.1.md`，不凭感觉。
+- 写库只能 `python pool.py db add ...`（直接连 sqlite3 写库违规）；`statement` 抄错一个标点就写不进去，这是故意的。
+- 查信息先查库：`python pool.py db query "<池>" --lib "{lib.name}" --topic 关键词`，命中后按 `source_path` 读原文。
+- 交付前必跑 `python pool.py db check "<池>" --lib "{lib.name}"`；**不合格不许报"完成"**，需补正 24h 内补齐。
+- 标准不适用时只能申请豁免（`【豁免申请】EX-日期-序号` + 用户书面确认），不得自行跳过。
 
 【本库特别注意】
 {notes_s}

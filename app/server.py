@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
-import shutil
 import string
 import subprocess
 import sys
@@ -189,8 +188,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._settings_get()
             if path == '/api/browse':
                 return self._browse(q.get('path', [''])[0])
-            if path == '/api/backup':
-                return self._backup_status(q.get('action', ['status'])[0])
             if path == '/api/doctor':
                 ok, out = run_pool('doctor', timeout=60)
                 return self._json({'ok': ok, 'output': out})
@@ -278,17 +275,14 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- 设置 ----------
     def _settings_get(self):
         cfg = load_cfg()
-        rclone = shutil.which('rclone')
         return self._json({
             'ok': True,
             'pool': str(self.ctx.root),
             'config_pool': cfg.get('pool', ''),
             'port': cfg.get('port', 8765),
-            'backup': cfg.get('backup', {}),
-            'rclone': rclone or '',
             'tool': str(TOOL),
             'python': _py(),
-            'version': '1.0',
+            'version': '1.1',
         })
 
     def _settings_set(self, body: dict):
@@ -305,10 +299,6 @@ class Handler(BaseHTTPRequestHandler):
                 changed_pool = True
         if body.get('port'):
             cfg['port'] = int(body['port'])
-        if isinstance(body.get('backup'), dict):
-            b = cfg.get('backup') or {}
-            b.update({k: v for k, v in body['backup'].items() if v is not None})
-            cfg['backup'] = b
         save_cfg(cfg)
         return self._json({'ok': True, 'pool': str(self.ctx.root), 'changed_pool': changed_pool,
                            'note': '端口改动需重启服务生效' if body.get('port') else ''})
@@ -353,32 +343,6 @@ class Handler(BaseHTTPRequestHandler):
         parent = str(p.parent) if p.parent != p else ''
         return self._json({'ok': True, 'path': str(p), 'parent': parent, 'dirs': dirs,
                            'is_pool': (p / 'README.md').exists() and (p / '_AI助手信息').is_dir()})
-
-    def _backup_status(self, action):
-        cfg = load_cfg()
-        rc = shutil.which('rclone')
-        b = cfg.get('backup') or {}
-        if action == 'test':
-            if not rc:
-                return self._json({'ok': False, 'output': '未安装 rclone：先装 rclone 再测连接'})
-            remote = b.get('remote') or 'r2'
-            bucket = b.get('bucket') or ''
-            if not bucket:
-                return self._json({'ok': False, 'output': '还没填 bucket'})
-            try:
-                r = subprocess.run([rc, 'lsd', f'{remote}:{bucket}', '--max-depth', '1'],
-                                   capture_output=True, timeout=25)
-                out = (r.stdout or b'').decode('utf-8', 'replace') + (r.stderr or b'').decode('utf-8', 'replace')
-                return self._json({'ok': r.returncode == 0, 'output': out.strip()[:2000]})
-            except Exception as e:  # noqa: BLE001
-                return self._json({'ok': False, 'output': f'{type(e).__name__}: {e}'})
-        if action in ('push', 'pull', 'ls'):
-            if not b.get('enabled'):
-                return self._json({'ok': False, 'output': '备份未启用：先在设置里打开开关并填 bucket'})
-            ok, out = run_pool('backup', self.ctx.root, action, timeout=600)
-            return self._json({'ok': ok, 'output': out[-4000:]})
-        return self._json({'ok': True, 'rclone': rc or '', 'backup': b,
-                           'target': f"{b.get('remote') or 'r2'}:{b.get('bucket') or '（未填）'}/{b.get('prefix') or ''}"})
 
     # ---------- 建池 / 建库 / 导入 ----------
     def _newpool(self, body: dict):

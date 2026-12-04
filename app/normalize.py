@@ -21,7 +21,7 @@ from pathlib import Path
 from .check import check_library, STD_DIRS
 from .scan import read_text
 
-SKIP = {'.git', 'node_modules', '__pycache__'}
+SKIP = {'.git', 'node_modules', '__pycache__', '_db'}
 STD = {d[:2]: d[3:] for d in STD_DIRS}          # {'01': '整体架构', ...}
 SEM = [  # (标准编号, 关键词列表) —— 顺序即优先级；前半精确、后半宽松
     ('01', ('整体架构', '架构', '定位')), ('02', ('模块关系', '模块与路由', '模块')),

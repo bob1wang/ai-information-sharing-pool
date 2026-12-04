@@ -172,6 +172,7 @@ async function boot() {
     else if (op === 'import') importModal();
     else if (op === 'export') exportDrawer();
     else if (op === 'palette') openPalette();
+    else if (op === 'ai') { const l = analyze().libs.find(x => aiEntryPath(x)); if (l) { location.hash = '#/lib/' + encodeURIComponent(l.name); setTimeout(() => openAiEntry(l), 400); } }
   }, 250);
   // 后台补导航计数
   setTimeout(async () => {
@@ -496,6 +497,7 @@ function renderLib(a, lib) {
       </div>
       <div class="hero-cta">
         ${lib.readme ? `<button class="btn primary" onclick="location.hash='#/doc/${encodeURIComponent(lib.readme)}'">读 README</button>` : ''}
+        ${aiEntryPath(lib) ? `<button class="btn" id="libAI" title="把本库的 AI 接手提示词复制出来，发给任何 AI">⇪ AI 入口</button>` : ''}
         <button class="btn" id="libExport">导出这个库</button>
         <button class="btn" id="libAll">全池总览</button>
       </div>
@@ -515,19 +517,65 @@ function renderLib(a, lib) {
     </div>
   </div>
 
+  <div class="card" style="margin-top:16px">
+    <div class="card-h"><h3>最近改动</h3><span class="sub">这个库的"过程" · 点一篇在下方预览</span></div>
+    ${recent.map(d => `<div class="change-row" data-doc="${esc(d.path)}"><span class="lib" style="background:color-mix(in srgb,${lib.color} 12%,transparent);color:${lib.color}">${esc(d.secNo || '根')}</span><span class="t">${esc(d.title)}</span><span class="when">${rel(d.mtime)}</span></div>`).join('') || '<div class="faint">没有文档</div>'}
+  </div>
+
   <div class="split">
     <div class="card tree" id="tree">${treeHtml(lib)}</div>
     <div class="card reader" id="reader">
-      <div class="card-h"><h3>最近改动</h3><span class="sub">这个库的"过程"</span></div>
-      ${recent.map(d => `<div class="change-row" data-doc="${esc(d.path)}"><span class="lib" style="background:color-mix(in srgb,${lib.color} 12%,transparent);color:${lib.color}">${esc(d.secNo || '根')}</span><span class="t">${esc(d.title)}</span><span class="when">${rel(d.mtime)}</span></div>`).join('') || '<div class="faint">没有文档</div>'}
-      <div class="faint" style="font-size:12px;margin-top:14px">← 左侧点任一篇进入阅读；文档页右侧有大纲与阅读进度。</div>
+      <div class="empty" style="padding:80px 20px"><div class="big">在左侧目录树点一篇文档</div><p>正文会在这里直接预览；需要单独打开时，点右上角「去详情页」。</p></div>
     </div>
   </div>`;
   $('#view').innerHTML = html;
   bindTree(lib);
-  $$('.change-row').forEach(r => r.onclick = () => goDoc(r.dataset.doc));
+  $$('.change-row').forEach(r => r.onclick = () => { $$('#tree .tree-doc').forEach(d => d.classList.toggle('on', d.dataset.doc === r.dataset.doc)); previewDoc(r.dataset.doc); });
   $('#libExport').onclick = () => { location.href = 'api/export?libs=' + encodeURIComponent(lib.name); toast('正在打包 ' + lib.name); };
   $('#libAll').onclick = () => { location.hash = '#/overview'; };
+  const ai = $('#libAI'); if (ai) ai.onclick = () => openAiEntry(lib);
+}
+
+/* ---- AI 入口：每个库一个，只指向这个库 ---- */
+function aiEntryPath(lib) {
+  const d = (lib.sections || []).flatMap(s => s.docs).find(x => /00-7_AI接手提示词\.md$/.test(x.path));
+  return d ? d.path : '';
+}
+async function loadDocAny(path) {
+  if (S.static) {
+    const idx = (window.INDEX || []).find(x => x.p === path);
+    if (!idx) throw new Error('静态站未收录');
+    await loadScript('data/doc/' + idx.id + '.js');
+    return window.__DOC__;
+  }
+  return api('api/doc?path=' + encodeURIComponent(path));
+}
+async function openAiEntry(lib) {
+  const path = aiEntryPath(lib);
+  if (!path) { toast('这个库还没有 00-7_AI接手提示词.md', 'bad'); return; }
+  let doc;
+  try { doc = await loadDocAny(path); } catch (e) { toast('打不开：' + e.message, 'bad'); return; }
+  const dom = new DOMParser().parseFromString(doc.html || '', 'text/html');
+  const code = dom.querySelector('pre code');
+  const prompt = code ? code.textContent : '';
+  const mask = openModal(`AI 入口 · ${lib.name}`, `
+    <div class="ai-entry">
+      <div class="ai-entry-hint">下面这段是<strong>只针对「${esc(lib.name)}」这一个库</strong>的接手提示词：路径、文件清单、阅读顺序、本库特有的坑都在里面。复制后发给任何 AI（Claude / GPT / 豆包 / 本地 Agent）即可。</div>
+      <div class="ai-entry-meta">
+        <span class="pill info">库路径 ${esc((S.pool.root || '').replace(/[\\/]+$/, '') + '\\' + lib.name)}</span>
+        <span class="pill">${prompt.length} 字</span>
+        <a class="pill" href="#/doc/${encodeURIComponent(path)}">打开 00-7 原文 ↗</a>
+      </div>
+      <pre class="ai-entry-code" id="aiCode">${esc(prompt || '（没找到代码块，请直接打开 00-7 原文复制）')}</pre>
+    </div>`, {
+    wide: true,
+    footer: `<button class="btn" data-close>关闭</button><button class="btn primary" id="aiCopy">复制提示词</button>`
+  });
+  const btn = $('#aiCopy', mask);
+  btn.onclick = async () => {
+    try { await navigator.clipboard.writeText(prompt); toast('已复制，去发给 AI 吧'); }
+    catch (e) { toast('浏览器不允许自动复制，请手动选中复制', 'bad'); }
+  };
 }
 
 function treeHtml(lib) {
@@ -545,9 +593,47 @@ function bindTree(lib) {
     const box = $(`#tree [data-docs="${b.dataset.sec}"]`);
     box.style.display = box.style.display === 'none' ? '' : 'none';
   });
-  $$('#tree .tree-doc').forEach(d => d.onclick = () => goDoc(d.dataset.doc));
+  $$('#tree .tree-doc').forEach(d => d.onclick = () => {
+    $$('#tree .tree-doc').forEach(x => x.classList.toggle('on', x === d));
+    previewDoc(d.dataset.doc);
+  });
   const cur = S.route.view === 'doc' ? S.route.path : '';
   if (cur) $$('#tree .tree-doc').forEach(d => d.classList.toggle('on', d.dataset.doc === cur));
+}
+
+/* 库页内联预览：右侧直接渲染正文，不跳转；「去详情页」才进独立文档页 */
+async function previewDoc(path) {
+  const box = $('#reader'); if (!box) return;
+  box.innerHTML = '<div class="loading"><span class="spinner"></span> 正在渲染文档…</div>';
+  let doc = null;
+  try { doc = await loadDocAny(path); } catch (e) { box.innerHTML = `<div class="empty"><div class="big">打不开这篇文档</div><p>${esc(e.message)}</p></div>`; return; }
+  if (!doc) { box.innerHTML = '<div class="empty"><div class="big">文档不存在</div></div>'; return; }
+  const toc = (doc.outline || []).filter(o => o.level >= 2 && o.level <= 4);
+  const hasToc = toc.length >= 3;
+  box.innerHTML = `
+    <div class="doc-head">
+      <div style="min-width:0">
+        <div class="p">${esc(path)}</div>
+        <h1>${esc(doc.title)}</h1>
+        <div class="doc-meta"><span>${fmtB(doc.bytes || 0)}</span><span>修改于 ${esc(doc.mtime || '—')}</span>${doc.meta && doc.meta['结构合规'] ? `<span>${esc(doc.meta['结构合规'])}</span>` : ''}</div>
+      </div>
+      <div style="margin-left:auto;display:flex;gap:8px;flex:0 0 auto">
+        ${S.static ? '' : `<button class="btn sm" id="pvCopy">复制路径</button>`}
+        <button class="btn sm primary" id="pvOpen">去详情页 ↗</button>
+      </div>
+    </div>
+    <div class="doc-grid ${hasToc ? 'with-toc' : ''}">
+      <article class="md" id="mdBody">${doc.html}</article>
+      ${hasToc ? `<aside class="toc"><div class="h">本页大纲</div>${toc.map(o => `<a href="javascript:void(0)" data-t="${esc(o.id)}" class="l${o.level}">${esc(o.text)}</a>`).join('')}</aside>` : ''}
+    </div>`;
+  $('#pvOpen', box).onclick = () => goDoc(path);
+  const cp = $('#pvCopy', box); if (cp) cp.onclick = () => { navigator.clipboard?.writeText(path); toast('已复制相对路径'); };
+  $$('.toc a', box).forEach(a => a.onclick = () => {
+    const el = document.getElementById(a.dataset.t);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  observeToc();
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function goDoc(path) { location.hash = '#/doc/' + encodeURIComponent(path); }
@@ -623,7 +709,7 @@ async function renderTimeline() {
     try { S.timeline = S.static ? (await loadScript('data/timeline.js'), window.TIMELINE) : await api('api/timeline'); }
     catch (e) { $('#view').innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`; return; }
   }
-  const evs = (S.timeline || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const evs = (S.timeline || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.time || '').localeCompare(String(a.time || '')));
   const kinds = Array.from(new Set(evs.map(e => e.kind || '记录')));
   const cur = S.tlKind || '全部';
   const list = evs.filter(e => cur === '全部' || (e.kind || '记录') === cur);
@@ -714,7 +800,7 @@ async function renderSettings() {
   }
   $('#view').innerHTML = '<div class="loading"><span class="spinner"></span> 读取配置…</div>';
   try { S.settings = await api('api/settings'); } catch (e) { $('#view').innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`; return; }
-  const st = S.settings; const b = st.backup || {};
+  const st = S.settings;
   $('#view').innerHTML = `
   <div class="card-h" style="margin-bottom:10px"><h3 style="font-size:19px">设置</h3><span class="sub">配置写入工具目录 data/config.json，不进池</span></div>
   <div class="settings">
@@ -726,20 +812,17 @@ async function renderSettings() {
       <div class="form-row"><div class="lb">环境</div><div class="kv">
         <div>Python：<b>${esc(st.python)}</b></div>
         <div>工具目录：<b>${esc(st.tool)}</b></div>
-        <div>rclone：<b>${st.rclone ? esc(st.rclone) : '未安装（只影响云备份）'}</b></div>
       </div></div>
       <div class="settings-foot"><button class="btn primary" id="savePool">保存</button><button class="btn" id="runDoctor">环境自检</button></div>
     </div>
 
     <div class="card">
-      <div class="card-h"><h3>云备份 · Cloudflare R2</h3><span class="sub">S3 兼容，走 rclone</span></div>
-      <div class="form-row"><div class="lb">启用</div>
-        <div style="display:flex;align-items:center;gap:10px"><span class="switch ${b.enabled ? 'on' : ''}" id="bkSwitch"></span><span class="faint" style="font-size:12px">开启后 push/pull 才会执行</span></div></div>
-      <div class="form-row"><div class="lb">remote 名<div class="hint">rclone 里配置的远端名，通常 r2</div></div><input class="input" id="bkRemote" value="${esc(b.remote || 'r2')}" style="max-width:200px"></div>
-      <div class="form-row"><div class="lb">bucket</div><input class="input" id="bkBucket" value="${esc(b.bucket || '')}" placeholder="例如 ai-pool-backup"></div>
-      <div class="form-row"><div class="lb">路径前缀</div><input class="input" id="bkPrefix" value="${esc(b.prefix || 'ai-pool')}" style="max-width:240px"></div>
-      <div class="settings-foot"><button class="btn primary" id="saveBk">保存备份配置</button><button class="btn" id="testBk">测试连接</button><button class="btn" id="bkPush">推送</button><button class="btn" id="bkPull">拉取</button><button class="btn" id="bkLs">看远端</button></div>
-      <pre class="log-box" id="bkOut" style="margin-top:12px;display:none"></pre>
+      <div class="card-h"><h3>备份</h3><span class="sub">本地滚动 ＋ 打包带走</span></div>
+      <div class="faint" style="font-size:12.5px;line-height:1.9">
+        云备份（R2 / rclone）已于 2026-12-04 撤除，本工具不再对接任何云存储。<br>
+        日常：勾选项目 → 导出 <code>.poolpkg</code> → 放本机另一盘或移动盘，保留最近 10 份。<br>
+        换机：新机装 Python → 装本工具 → 导入 <code>.poolpkg</code> → 启动服务即可。
+      </div>
     </div>
 
     <div class="card">
@@ -764,28 +847,6 @@ async function renderSettings() {
     const r = await api('api/doctor').catch(e => ({ output: e.message }));
     openModal('环境自检', `<pre class="log-box" style="max-height:52vh">${esc(r.output)}</pre>`);
   };
-  let bkOn = !!b.enabled;
-  $('#bkSwitch').onclick = e => { bkOn = !bkOn; e.currentTarget.classList.toggle('on', bkOn); };
-  $('#saveBk').onclick = async () => {
-    try {
-      await api('api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ backup: { enabled: bkOn, remote: $('#bkRemote').value.trim(), bucket: $('#bkBucket').value.trim(), prefix: $('#bkPrefix').value.trim() } }) });
-      toast('备份配置已保存', 'ok');
-    } catch (e) { toast('保存失败：' + e.message, 'err'); }
-  };
-  $('#testBk').onclick = async () => {
-    const out = $('#bkOut'); out.style.display = 'block'; out.textContent = '测试中…';
-    const r = await api('api/backup?action=test').catch(e => ({ ok: false, output: e.message }));
-    out.textContent = (r.ok ? '✓ 连接成功\n' : '✗ 未连通\n') + (r.output || '');
-  };
-  const bkRun = async (act, label) => {
-    const out = $('#bkOut'); out.style.display = 'block'; out.textContent = label + '中…（大池可能要几十秒）';
-    const r = await api('api/backup?action=' + act).catch(e => ({ ok: false, output: e.message }));
-    out.textContent = (r.ok ? '✓ ' : '✗ ') + (r.output || '完成');
-    if (r.ok) toast(label + '完成', 'ok');
-  };
-  $('#bkPush').onclick = () => bkRun('push', '推送');
-  $('#bkPull').onclick = () => bkRun('pull', '拉取');
-  $('#bkLs').onclick = () => bkRun('ls', '列目录');
   $('#reindex').onclick = async () => {
     try { const r = await api('api/reindex'); toast(`索引已重建：${r.docs || r.indexed || ''} 篇`, 'ok'); } catch (e) { toast(e.message, 'err'); }
   };

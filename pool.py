@@ -10,7 +10,9 @@
   python pool.py newlib <池目录> <项目名>           按规范生成新项目库骨架
   python pool.py init   <新池目录> [--name 名称] [--owner 我] [--no-demo] [--yes]
                                                     从零搭一个标准池（新手入口，可带示例库）
-  python pool.py doctor                            环境自检（Python/FTS5/模板/写权限/rclone）
+  python pool.py doctor                            环境自检（Python/FTS5/模板/写权限/库路径）
+  python pool.py db init|add|query|check|export <池目录> --lib 库名
+                                                    每库微型数据库（MD 的切片索引 + 流水）
   python pool.py kit-snapshot <池目录>              把当前池的机制区固化为模板包
 """
 from __future__ import annotations
@@ -19,16 +21,19 @@ import argparse
 import json
 import os
 import shutil
+import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from app.check import check_pool          # noqa: E402
+from app.check import check_pool, check_links   # noqa: E402
 from app.pack import export_libs, import_package, inspect_package  # noqa: E402
 from app.scan import scan_pool            # noqa: E402
+from app import aientry, normalize, db as dbmod  # noqa: E402
 
 KIT = HERE / 'kit'
 TPL = HERE / 'templates'
@@ -113,11 +118,6 @@ def cmd_site(args):
     return 0
 
 
-def cmd_backup(args):
-    from app.backup import main as backup_main
-    return backup_main(args.rest)
-
-
 def cmd_newlib(args):
     root = Path(args.pool)
     name = args.name
@@ -172,7 +172,10 @@ def cmd_newlib(args):
         '| 编号 | 交付物 | 位置 | 交付日期 | 验收人 | 状态 |\n|---|---|---|---|---|---|\n| D1 | （待填） | — | — | — | 草案 |\n',
         encoding='utf-8')
     print(f'已生成项目库骨架：{lib}')
-    print(f'  下一步：填 README 第一节与 00-4 待补充总账；有内容后跑 pool.py check "{root}"')
+    r = aientry.gen_lib(root, lib)
+    print(f'  AI 入口：00_索引与导读/00-7_AI接手提示词.md（{r["action"]}），README 已挂「AI 入口」行')
+    print(f'  下一步：填 README 第一节与 00-4 待补充总账；有内容后跑 pool.py check "{root}"；'
+          f'内容多了跑 pool.py aientry "{root}" --lib "{name}" 刷新入口')
     return 0
 
 
@@ -382,6 +385,10 @@ def cmd_init(args):
     print(f'  1) python pool.py serve "{root}"          浏览器里看这个池')
     print(f'  2) python pool.py newlib "{root}" "我的第一个项目"')
     print(f'  3) 打开 {root / "开始使用.md"} 照着发给 AI')
+    if with_demo:
+        demo7 = root / DEMO_NAME / '00_索引与导读' / '00-7_AI接手提示词.md'
+        if demo7.exists():
+            print(f'\n  试试 AI 入口：把 {demo7} 里的代码块复制给任何 AI，它就知道只在这个库里干活。')
     return 0
 
 
@@ -430,10 +437,6 @@ def cmd_doctor(args):
     else:
         print('! 还没有 config.json（首次 init 或 serve 后自动生成）')
 
-    from app.backup import rclone
-    exe = rclone()
-    print(f'{"✓" if exe else "!"} rclone  {exe or "未安装（只影响云备份，不影响浏览/体检/打包）"}')
-
     print('\n结论：' + ('环境就绪，可以 pool.py init / serve' if ok else '有阻塞项，先解决上面标 ✗ 的'))
     return 0 if ok else 1
 
@@ -458,6 +461,217 @@ def cmd_kit(args):
         {'snapshotAt': __import__('time').strftime('%Y-%m-%d %H:%M:%S'), 'from': str(src), 'items': n},
         ensure_ascii=False, indent=1), encoding='utf-8')
     print(f'模板包已更新：{KIT}（{n} 项）')
+    return 0
+
+
+def cmd_aientry(args):
+    libs = [x.strip() for x in (args.libs or '').split(',') if x.strip()]
+    res = aientry.run(args.pool, libs or None, force=args.force)
+    print(f'\nAI 入口（按库生成 00-7）  池：{args.pool}')
+    for r in res:
+        extra = '，README 加入口行' if r.get('readme_line') else ''
+        print(f'  · {r["lib"]:<12} {r["action"]}{extra}')
+    print('  口径：AI 入口按库不按池——干哪个项目的活，就发哪个库的 00-7。')
+    return 0
+
+
+def cmd_normalize(args):
+    libs = [x.strip() for x in (args.libs or '').split(',') if x.strip()]
+    res = normalize.run(args.pool, libs or None, dry=args.dry_run, backup_dir=args.backup_dir, no_backup=args.no_backup)
+    print(f'\n规范化（升级为「合规」）  池：{args.pool}{"  [dry-run 预览]" if args.dry_run else ""}')
+    for r in res:
+        if r.get('skipped'):
+            print(f'  · {r["lib"]:<12} 跳过（{r["skipped"]}）')
+            continue
+        print(f'  · {r["lib"]:<12} {r["before"]} → {r.get("after", "(预览)")}')
+        for o, n in r['moves']:
+            print(f'      改名  {o}  →  {n}')
+        for f in r['index_made']:
+            print(f'      新建  00_索引与导读/{f}')
+        for f in r['dirs_made']:
+            print(f'      新建  {f}')
+        if r['links']:
+            print(f'      链接  改写 {r["links"]} 篇引用')
+        if r.get('backup'):
+            print(f'      备份  {r["backup"]}')
+    if args.dry_run:
+        print('  确认无误后去掉 --dry-run 执行（执行前自动整库备份到 data/backups/）')
+    bad = check_links(args.pool)
+    hard = sum(1 for b in bad if b['kind'] != 'soft')
+    print(f'  断链检查：硬断链 {hard} 处' + ('' if not bad else '（pool.py links 查看明细）'))
+    return 0
+
+
+def cmd_links(args):
+    bad = check_links(args.pool)
+    hard = [b for b in bad if b['kind'] != 'soft']
+    soft = [b for b in bad if b['kind'] == 'soft']
+    print(f'\n断链检查  池：{args.pool}   硬断链 {len(hard)} 处 ｜ 仅写文件名(可忽略) {len(soft)} 处')
+    for b in hard:
+        print(f'  [{b["kind"]}] {b["file"]}  →  {b["target"]}')
+    if soft and args.all:
+        print('  -- 以下为反引号里只写了文件名、实际文件在池内存在（口径问题，非真断链）--')
+        for b in soft:
+            print(f'  [soft] {b["file"]}  →  {b["target"]}')
+    return 0 if not hard else 1
+
+
+def _dump_rows(rows: list[dict], limit: int = 0) -> None:
+    if not rows:
+        print('  （无记录）')
+        return
+    for r in rows[:limit or len(rows)]:
+        keys = [k for k in ('id', 'code', 'topic', 'statement', 'summary', 'name', 'value', 'unit',
+                            'claim_type', 'trust_tier', 'status', 'source_path', 'anchor', 'created_at') if k in r]
+        bits = []
+        for k in keys:
+            v = r[k]
+            if k in ('statement', 'summary') and v:
+                v = (v[:38] + '…') if len(str(v)) > 38 else v
+            if v not in (None, '', '[]'):
+                bits.append(f'{v}' if k in ('id', 'statement', 'summary') else f'{k}={v}')
+        print('  · ' + ' ｜ '.join(str(b) for b in bits))
+
+
+def cmd_db(args):
+    sub = args.dbcmd
+    libs = [x.strip() for x in (args.lib or '').split(',') if x.strip()]
+    root = Path(args.pool)
+
+    if sub == 'init':
+        if args.all and not libs:
+            libs = [d.name for d in sorted(root.iterdir())
+                    if d.is_dir() and not d.name.startswith(('_', '.'))]
+        if not libs:
+            print('✗ 需要 --lib 库名（或 --all）')
+            return 2
+        print(f'\n每库数据库初始化  池：{root}')
+        for l in libs:
+            r = dbmod.init_lib(args.pool, l, force=args.force)
+            print(f'  · {r["lib"]:<10} {r["action"]}  {r["db"]}')
+        print('  口径：MD 是正文，DB 只是可从正文逐字摘出的原子条目；_db 是数据，不可删。')
+        return 0
+
+    if not libs:
+        print('✗ 需要 --lib 库名')
+        return 2
+    lib = libs[0]
+
+    if sub == 'add':
+        r = dbmod.add(args.pool, lib, args.table,
+                      topic=args.topic, statement=args.statement, quote=args.quote,
+                      source=args.source, anchor=args.anchor, claim_type=args.claim_type,
+                      trust=args.trust, holder=args.holder, target_date=args.target_date,
+                      confidence=args.confidence, summary=args.summary, detail=args.detail,
+                      kind=args.kind, code=args.code, priority=args.priority,
+                      value=args.value, unit=args.unit, method=args.method, name=args.name,
+                      path=args.path, note=args.note, evidence_path=args.evidence_path,
+                      left=args.left, right=args.right, severity=args.severity,
+                      arbiter=args.arbiter, bump=args.bump, force=args.force)
+        tag = {'insert': '已写入', 'bump': f'证据累加（现 {r.get("evidence_count")} 条）'}.get(r.get('action'), '已写入')
+        print(f'✓ {r["table"]}#{r["id"]} {tag}  {lib}/_db/{lib}.db')
+        for w in r.get('warn') or []:
+            print(f'  ! {w}')
+        return 0
+
+    if sub == 'query':
+        rows = dbmod.query(args.pool, lib, sql=args.sql, table=args.table, topic=args.topic,
+                           status=args.status, grep=args.grep, limit=args.limit)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        else:
+            print(f'\n查询  {lib} · {args.table}  命中 {len(rows)} 条')
+            _dump_rows(rows)
+        return 0
+
+    if sub == 'check':
+        print(f'\n每库数据库核查  池：{root}')
+        bad = 0
+        for l in libs:
+            r = dbmod.check_lib(args.pool, l, day=args.day or None)
+            c = r['counts']
+            print(f'\n── {l} ──  {r["verdict"]}'
+                  f'   fact {c.get("fact", 0)} / metric {c.get("metric", 0)} / todo {c.get("todo", 0)}'
+                  f' / event {c.get("event", 0)} / artifact {c.get("artifact", 0)}'
+                  f' / contradiction {c.get("contradiction", 0)}')
+            k = r.get('kpi') or {}
+            if k:
+                print(f'   KPI：' + '  '.join(f'{a} {b}' for a, b in k.items()))
+            if not r['items']:
+                print('   D1–D9 全过，G 类无缺口')
+            for cid, level, msg in r['items']:
+                print(f'   [{level}] {cid}  {msg}')
+            bad += 1 if r['verdict'] == '不合格' else 0
+        print('\n判定口径：不合格 → 禁止报完成；需补正 → 24h 内补齐；合格 → 可报完成。')
+        return 1 if bad else 0
+
+    if sub == 'index':
+        for l in libs:
+            r = dbmod.index_docs(args.pool, l)
+            print(f'  · {r["lib"]}：登记 {r["docs"]} 篇')
+        return 0
+
+    if sub == 'export':
+        for l in libs:
+            r = dbmod.export_lib(args.pool, l)
+            print(f'  · {r["lib"]}：{r["rows"]} 行 → {r["out"]}')
+        return 0
+
+    if sub == 'retopic':
+        if args.old is None or not args.topic:
+            print('✗ 需要 --old fact 编号 --topic 新主题')
+            return 2
+        r = dbmod.retopic(args.pool, lib, args.old, args.topic)
+        print(f'✓ fact#{r["id"]} 主题：{r["from"]} → {r["to"]}')
+        return 0
+
+    if sub == 'supersede':
+        if args.old is None or args.new is None:
+            print('✗ 需要 --old 旧 fact 编号 --new 新 fact 编号')
+            return 2
+        r = dbmod.supersede(args.pool, lib, args.old, args.new, args.note)
+        print(f'✓ fact#{r["old"]} 已置「已推翻」，superseded_by → fact#{r["new"]}')
+        return 0
+
+    print(f'✗ 不认识的子命令：{sub}')
+    return 2
+
+
+def cmd_log(args):
+    """往池的工作留痕追加一条，并在一致性维护台账记一行。"""
+    root = Path(args.pool)
+    today = time.strftime('%Y-%m-%d')
+    hhmm = time.strftime('%H:%M')
+    log = root / '_AI助手信息' / '工作留痕' / f'{today}.md'
+    if not log.exists():
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(f'# {today} · 工作留痕\n', encoding='utf-8')
+    body = args.body.strip()
+    entry = f'''
+
+## {hhmm} · {args.title}{'（' + args.lib + '）' if args.lib else ''}
+
+- **做了什么**：{body}
+- **结果**：{args.result or '见上'}
+- **凭证检查**：{'本条含凭证，已脱敏' if args.has_secret else '本条无敏感凭证 ☑'}
+'''
+    with log.open('a', encoding='utf-8') as f:
+        f.write(entry)
+    print(f'留痕已追加：{log}')
+    ledger = root / '_AI助手信息' / '工作留痕' / '一致性维护规程.md'
+    if ledger.exists() and args.lib:
+        s = ledger.read_text(encoding='utf-8')
+        nums = [int(x) for x in re.findall(r'^\|\s*(\d+)\s*\|', s, re.M)]
+        row = f'| {max(nums) + 1 if nums else 1} | {today} | {args.lib} | {args.title} | {body[:120]} | {"见留痕 " + hhmm} | 已同步 | {args.result or "—"} |'
+        lines = s.split('\n')
+        last = max((i for i, ln in enumerate(lines) if re.match(r'^\|\s*\d+\s*\|', ln)), default=-1)
+        if last >= 0:
+            lines.insert(last + 1, row)          # 紧跟最后一条编号行，保持表格连续
+            s = '\n'.join(lines)
+        else:
+            s = s.rstrip() + '\n\n' + row
+        ledger.write_text(s, encoding='utf-8')
+        print(f'台账已记一行：{ledger}')
     return 0
 
 
@@ -508,16 +722,85 @@ def main():
     p.set_defaults(demo=None)
     p.set_defaults(func=cmd_init)
 
-    p = sub.add_parser('doctor', help='环境自检（Python/FTS5/模板/写权限/rclone）')
+    p = sub.add_parser('doctor', help='环境自检（Python/FTS5/模板/写权限/库路径）')
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser('kit-snapshot', help='把当前池机制区固化为模板包')
     p.add_argument('pool')
     p.set_defaults(func=cmd_kit)
 
-    p = sub.add_parser('backup', help='云备份（rclone / Cloudflare R2）：init|push|pull|ls|check')
-    p.add_argument('rest', nargs=argparse.REMAINDER)
-    p.set_defaults(func=cmd_backup)
+    p = sub.add_parser('db', help='每库微型数据库：init|add|query|check|index|export|supersede|retopic')
+    p.add_argument('dbcmd', help='init / add / query / check / index / export / supersede / retopic')
+    p.add_argument('pool')
+    p.add_argument('--lib', default='', help='库名，逗号分隔（check 可多库）')
+    p.add_argument('--all', action='store_true', help='init 时覆盖全部项目库')
+    p.add_argument('--table', default='fact',
+                   help='fact / metric / todo / event / artifact / contradiction')
+    p.add_argument('--topic', default='')
+    p.add_argument('--statement', default='', help='结论原句（应与 --quote 一致）')
+    p.add_argument('--quote', default='', help='MD 里的逐字原文，用于命中校验')
+    p.add_argument('--from', dest='source', default='', help='出处文件（相对本库）')
+    p.add_argument('--anchor', default='', help='条目编号 / 章节号')
+    p.add_argument('--claim-type', default='', help='事实 / 判断 / 预测 / 直觉')
+    p.add_argument('--trust', default='', help='T1 实测裁定 / T2 文档 / T3 自拟')
+    p.add_argument('--holder', default='', help='谁下的判断')
+    p.add_argument('--target-date', default='', help='预测的到期日 YYYY-MM-DD')
+    p.add_argument('--confidence', default='')
+    p.add_argument('--summary', default='', help='event 摘要')
+    p.add_argument('--detail', default='')
+    p.add_argument('--kind', default='', help='event 类别 / contradiction 类型')
+    p.add_argument('--code', default='', help='todo 编号（对齐 00-4）')
+    p.add_argument('--priority', default='')
+    p.add_argument('--value', type=float, default=None, help='metric 数值')
+    p.add_argument('--unit', default='')
+    p.add_argument('--method', default='', help='metric 怎么测的（必填）')
+    p.add_argument('--name', default='')
+    p.add_argument('--path', default='', help='artifact 交付物路径')
+    p.add_argument('--note', default='')
+    p.add_argument('--evidence-path', default='', help='event 的证据（如当日留痕）')
+    p.add_argument('--left', type=int, default=None, help='contradiction 左条 fact id')
+    p.add_argument('--right', type=int, default=None, help='contradiction 右条 fact id')
+    p.add_argument('--severity', default='')
+    p.add_argument('--arbiter', default='')
+    p.add_argument('--old', type=int, default=None, help='supersede 旧 fact id')
+    p.add_argument('--new', type=int, default=None, help='supersede 新 fact id')
+    p.add_argument('--sql', default='', help='query 时直接给 SELECT（只读）')
+    p.add_argument('--status', default='', help='query 过滤状态')
+    p.add_argument('--grep', default='', help='query 关键词')
+    p.add_argument('--limit', type=int, default=30)
+    p.add_argument('--day', default='', help='check 的基准日 YYYY-MM-DD')
+    p.add_argument('--json', action='store_true')
+    p.add_argument('--bump', action='store_true', help='证据累加：同结论第二次验证时用')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(func=cmd_db)
+
+    p = sub.add_parser('aientry', help='按库生成/刷新 AI 入口（00-7_AI接手提示词.md）并挂到 README')
+    p.add_argument('pool')
+    p.add_argument('--libs', default='', help='库名，逗号分隔；留空=全部库')
+    p.add_argument('--force', action='store_true', help='手写的 00-7 也覆盖（保留「本库特别注意」段）')
+    p.set_defaults(func=cmd_aientry)
+
+    p = sub.add_parser('normalize', help='把不合规/声明式合规的库升级为合规（自动备份，不改证据区）')
+    p.add_argument('pool')
+    p.add_argument('--libs', default='', help='库名，逗号分隔；留空=全部库')
+    p.add_argument('--dry-run', action='store_true', help='只看计划不写盘')
+    p.add_argument('--no-backup', action='store_true', help='不自动备份（不建议）')
+    p.add_argument('--backup-dir', default=str(DATA / 'backups'))
+    p.set_defaults(func=cmd_normalize)
+
+    p = sub.add_parser('links', help='扫描池内断链（Markdown 相对链接 + 反引号里的 .md 路径）')
+    p.add_argument('pool')
+    p.add_argument('--all', action='store_true', help='连「仅写文件名」的软提示也列出来')
+    p.set_defaults(func=cmd_links)
+
+    p = sub.add_parser('log', help='追加一行工作留痕，并在一致性台账记一行')
+    p.add_argument('pool')
+    p.add_argument('title', help='条目标题，如「AI 入口刷新」')
+    p.add_argument('body', help='做了什么（一句话）')
+    p.add_argument('--lib', default='', help='涉及的项目库名；填了才记台账')
+    p.add_argument('--result', default='', help='结果/影响')
+    p.add_argument('--has-secret', action='store_true', help='本条含凭证（写入前须已脱敏）')
+    p.set_defaults(func=cmd_log)
 
     args = ap.parse_args()
     sys.exit(args.func(args))

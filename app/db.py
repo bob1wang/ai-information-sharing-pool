@@ -1,0 +1,795 @@
+# -*- coding: utf-8 -*-
+"""每库微型数据库（`<库>\\_db\\<库名>.db`）——MD 的切片索引 + 流水。
+
+设计口径（与《信息回写标准》v1.1 一致，改这里必须同批改标准）：
+  1. MD 是正文，DB 只是"可从正文逐字摘出来的原子条目"的投影；
+  2. 任何写入都必须带 --from（出处文件）与逐字命中校验，抄错一个标点就写不进去；
+  3. 同一 (topic, statement) 只允许一条「有效」，重复验证走 evidence_count +1，不新增行；
+  4. 零第三方依赖，只吃标准库 sqlite3。
+
+对外只用三件事：init（建库）、add（闸门 + 写入）、check（D/G 核查）。
+不允许 AI 直接用 sqlite3 连库写（标准 N-07），所有写入都经过 add 的校验。
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+
+SCHEMA_VERSION = '1'
+CLAIM_TYPES = ('事实', '判断', '预测', '直觉')
+TRUST_TIERS = ('T1', 'T2', 'T3')
+CONTRADICTION_KINDS = ('真矛盾', '时间性取代', '时间性回退', '否定伪影', '待判')
+SKIP_DIRS = {'_db', '.git', 'node_modules', '__pycache__'}
+MAX_STATEMENT = 200
+
+DDL = '''
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS _meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fact (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib            TEXT NOT NULL,
+  topic          TEXT NOT NULL,
+  statement      TEXT NOT NULL,
+  claim_type     TEXT NOT NULL,
+  trust_tier     TEXT NOT NULL DEFAULT 'T2',
+  holder         TEXT DEFAULT '',
+  source_path    TEXT NOT NULL,
+  anchor         TEXT DEFAULT '',
+  evidence_count INTEGER NOT NULL DEFAULT 1,
+  quotes         TEXT NOT NULL DEFAULT '[]',
+  target_date    TEXT DEFAULT '',
+  confidence     TEXT DEFAULT '',
+  status         TEXT NOT NULL DEFAULT '有效',
+  superseded_by  INTEGER DEFAULT NULL,
+  supersede_note TEXT DEFAULT '',
+  match_mode     TEXT DEFAULT 'exact',
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL,
+  actor          TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS metric (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib           TEXT NOT NULL,
+  topic         TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  value         REAL DEFAULT NULL,
+  unit          TEXT DEFAULT '',
+  method        TEXT DEFAULT '',
+  statement     TEXT NOT NULL,
+  source_path   TEXT NOT NULL,
+  anchor        TEXT DEFAULT '',
+  measured_at   TEXT DEFAULT '',
+  match_mode    TEXT DEFAULT 'exact',
+  created_at    TEXT NOT NULL,
+  actor         TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS todo (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib         TEXT NOT NULL,
+  code        TEXT DEFAULT '',
+  statement   TEXT NOT NULL,
+  priority    TEXT DEFAULT 'B',
+  status      TEXT DEFAULT '待办',
+  owner       TEXT DEFAULT '',
+  due         TEXT DEFAULT '',
+  source_path TEXT NOT NULL,
+  anchor      TEXT DEFAULT '',
+  match_mode  TEXT DEFAULT 'exact',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  actor       TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS event (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib           TEXT NOT NULL,
+  kind          TEXT NOT NULL,
+  summary       TEXT NOT NULL,
+  detail        TEXT DEFAULT '',
+  source_path   TEXT DEFAULT '',
+  evidence_path TEXT DEFAULT '',
+  created_at    TEXT NOT NULL,
+  day           TEXT NOT NULL,
+  actor         TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS artifact (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib         TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  path        TEXT DEFAULT '',
+  sha256      TEXT DEFAULT '',
+  bytes       INTEGER DEFAULT NULL,
+  note        TEXT DEFAULT '',
+  source_path TEXT DEFAULT '',
+  created_at  TEXT NOT NULL,
+  actor       TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS contradiction (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib         TEXT NOT NULL,
+  topic       TEXT NOT NULL,
+  left_fact   INTEGER NOT NULL,
+  right_fact  INTEGER NOT NULL,
+  kind        TEXT NOT NULL DEFAULT '待判',
+  severity    TEXT NOT NULL DEFAULT '中',
+  status      TEXT NOT NULL DEFAULT '待裁决',
+  arbiter     TEXT DEFAULT '',
+  note        TEXT DEFAULT '',
+  source_path TEXT DEFAULT '',
+  created_at  TEXT NOT NULL,
+  resolved_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS doc_index (
+  lib        TEXT NOT NULL,
+  relpath    TEXT NOT NULL,
+  title      TEXT DEFAULT '',
+  bytes      INTEGER DEFAULT NULL,
+  mtime      TEXT DEFAULT '',
+  sha256     TEXT DEFAULT '',
+  indexed_at TEXT NOT NULL,
+  PRIMARY KEY (lib, relpath)
+);
+
+-- 关联图：节点与边（P1 只建表，先只写显式语义边；实体抽取留到攒够 200 条 fact 之后）
+CREATE TABLE IF NOT EXISTS entity (
+  id         TEXT PRIMARY KEY,
+  lib        TEXT NOT NULL,
+  kind       TEXT DEFAULT '',
+  name       TEXT NOT NULL,
+  alias      TEXT DEFAULT '[]',
+  note       TEXT DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS edge (
+  src_type TEXT NOT NULL,
+  src_id   TEXT NOT NULL,
+  rel      TEXT NOT NULL,
+  dst_type TEXT NOT NULL,
+  dst_id   TEXT NOT NULL,
+  weight   REAL DEFAULT 1,
+  evidence TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (src_type, src_id, rel, dst_type, dst_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_live ON fact(topic, statement) WHERE status = '有效';
+CREATE INDEX IF NOT EXISTS ix_fact_topic ON fact(topic, status);
+CREATE INDEX IF NOT EXISTS ix_fact_src ON fact(source_path);
+CREATE INDEX IF NOT EXISTS ix_metric_topic ON metric(topic);
+CREATE INDEX IF NOT EXISTS ix_todo_status ON todo(status);
+CREATE INDEX IF NOT EXISTS ix_event_day ON event(day, lib);
+CREATE INDEX IF NOT EXISTS ix_edge_src ON edge(src_type, src_id);
+CREATE INDEX IF NOT EXISTS ix_edge_dst ON edge(dst_type, dst_id);
+'''
+
+CRED_PAT = re.compile(
+    r'(password|passwd|pwd\s*[:=]|secret|api[_-]?key|access[_-]?key|AKIA[0-9A-Z]{16}|'
+    r'sk-[A-Za-z0-9]{16,}|BEGIN [A-Z ]*PRIVATE KEY|连接串|Bearer\s+[A-Za-z0-9._-]{20,})',
+    re.I)
+
+
+# ---------------------------------------------------------------- 基础
+def _utf8_stdout():
+    for s in (os.sys.stdout, os.sys.stderr):
+        try:
+            s.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def lib_path(pool, lib: str) -> Path:
+    p = Path(pool).expanduser().resolve() / lib
+    if not p.is_dir():
+        raise SystemExit(f'✗ 找不到项目库目录：{p}')
+    return p
+
+
+def db_file(pool, lib: str) -> Path:
+    return lib_path(pool, lib) / '_db' / f'{lib}.db'
+
+
+def connect(pool, lib: str, create: bool = False) -> sqlite3.Connection:
+    p = lib_path(pool, lib)
+    dbp = p / '_db' / f'{lib}.db'
+    if not dbp.exists() and not create:
+        raise SystemExit(f'✗ 该库还没有数据库：{dbp}\n  先跑：python pool.py db init "{pool}" --lib "{lib}"')
+    dbp.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(dbp))
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA foreign_keys = ON')
+    return c
+
+
+def norm(s: str) -> str:
+    """折叠所有空白（含换行、全角空格）为单个半角空格，用于逐字比对。"""
+    if not s:
+        return ''
+    s = s.replace('\u3000', ' ').replace('\u00a0', ' ')
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def strip_md(s: str) -> str:
+    """去掉行内标记，仅用于"软命中"兜底判定（正文里有 **加粗**、`代码` 时）。"""
+    s = re.sub(r'<[^>]{1,20}>', '', s or '')
+    return re.sub(r'[`*_~]', '', s)
+
+
+def find_quote(text: str, quote: str) -> str | None:
+    """返回 'exact' / 'soft' / None。exact=折叠空白后逐字命中；soft=再去掉行内标记后命中。"""
+    a, b = norm(text), norm(quote)
+    if not b:
+        return None
+    if b in a:
+        return 'exact'
+    if strip_md(b) and strip_md(b) in strip_md(a):
+        return 'soft'
+    return None
+
+
+def read_rel(pool, lib: str, rel: str) -> tuple[Path, str]:
+    """把 --from 解析成库内绝对路径；同时兼容"相对池根"与"绝对路径"。"""
+    rel = (rel or '').strip().replace('\\', '/').lstrip('./')
+    base = lib_path(pool, lib)
+    cands = [base / rel, Path(pool).resolve() / rel, Path(rel)]
+    for c in cands:
+        if c.is_file():
+            return c, c.read_text(encoding='utf-8', errors='replace')
+    raise SystemExit(f'✗ 出处文件不存在：{rel}\n  应写成相对本库的路径，如 04_关键决策/04-1_关键决策.md')
+
+
+def _now() -> str:
+    return time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _today() -> str:
+    return time.strftime('%Y-%m-%d')
+
+
+def _meta_get(c, k, default=''):
+    r = c.execute('SELECT value FROM _meta WHERE key=?', (k,)).fetchone()
+    return r['value'] if r else default
+
+
+def _meta_set(c, k, v):
+    c.execute('INSERT INTO _meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (k, v))
+
+
+# ---------------------------------------------------------------- init
+def init_lib(pool, lib: str, force: bool = False) -> dict:
+    p = lib_path(pool, lib)
+    dbp = p / '_db' / f'{lib}.db'
+    existed = dbp.exists()
+    if existed and not force:
+        return {'lib': lib, 'db': str(dbp), 'action': 'skip（已存在，加 --force 才重建）'}
+    if existed and force:
+        bak = dbp.with_suffix(f'.db.bak-{time.strftime("%Y%m%d-%H%M%S")}')
+        dbp.replace(bak)
+    c = connect(pool, lib, create=True)
+    c.executescript(DDL)
+    _meta_set(c, 'schema_version', SCHEMA_VERSION)
+    _meta_set(c, 'lib', lib)
+    _meta_set(c, 'created_at', _now())
+    _meta_set(c, 'generator', 'pool.py db init')
+    _meta_set(c, 'note', 'MD 为主，本库只存可从正文逐字摘出的原子条目；不可删除，不作缓存')
+    c.commit()
+    c.close()
+    (p / '_db' / 'export').mkdir(exist_ok=True)
+    (p / '_db' / 'README.md').write_text(_db_readme(lib), encoding='utf-8')
+    return {'lib': lib, 'db': str(dbp), 'action': 'rebuilt' if existed else 'created'}
+
+
+def _db_readme(lib: str) -> str:
+    return f'''# `_db` 说明（{lib}）
+
+> **这是数据，不是缓存。** 不要删；`data\\pool.db` 才是可删的索引缓存。
+> **只能通过命令写**：`python pool.py db add ...`。直接连 sqlite3 写库违反《信息回写标准》N-07。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `{lib}.db` | 本库微型数据库（SQLite，零依赖） |
+| `export\\*.csv` | `db export` 产出的可读副本，换机/丢库时用来核对与重建 |
+
+## 表
+
+| 表 | 装什么 | 谁写 |
+|---|---|---|
+| `fact` | 原子声称（四型 + 信任层 + 证据计数） | AI，经 `db add --table fact` |
+| `metric` | 实测数值 | AI，经 `db add --table metric` |
+| `todo` | 未决事项（与 00-4 行对应） | AI |
+| `event` | 事件流水（每次改动至少一行） | AI |
+| `artifact` | 交付物元数据 | AI |
+| `contradiction` | 两条互斥声称 + 裁决状态 | AI，发现矛盾时 |
+| `entity` / `edge` | 关联图节点与边 | 先空着，攒够 fact 后再填 |
+| `doc_index` | 本文档的标题/大小/hash | `db index` |
+
+## 三条铁律
+
+1. 先写 MD，再投影 DB；`statement` 必须是 MD 里逐字存在的一句话（抄错一个标点写不进去）。
+2. 同一 `(topic, statement)` 只留一条「有效」；第二次独立验证走 `--bump`，`evidence_count` +1，不新增行。
+3. 交付前跑 `python pool.py db check "{lib}"`；有不合格项时**不许报完成**。
+'''
+
+
+# ---------------------------------------------------------------- add
+def _check_common(lib, table, statement, source_path, text, quote):
+    """写入前的闸门。返回 (match_mode, 警告列表)；不通过直接抛 SystemExit。"""
+    if not statement:
+        raise SystemExit('✗ 内容为空')
+    if len(statement) > MAX_STATEMENT:
+        raise SystemExit(f'✗ 太长（{len(statement)} 字 > {MAX_STATEMENT}）：DB 只存原子条目，整段正文留在 MD（N-08）')
+    if CRED_PAT.search(statement) or CRED_PAT.search(quote or ''):
+        raise SystemExit('✗ 疑似凭证（密码/Token/Key/连接串），一律不入库（N-04 / D7）')
+    mode = find_quote(text, quote or statement)
+    if not mode:
+        raise SystemExit(
+            '✗ 逐字命中失败（D8）——MD 里找不到这句话，所以不能投影进 DB。\n'
+            f'  出处：{source_path}\n  待查：{(quote or statement)[:80]}\n'
+            '  处理：先把这句话写进 MD（或从 MD 里原样复制），再重试。')
+    warns = []
+    if mode == 'soft':
+        warns.append('软命中：正文里有行内标记（**加粗**/`代码`），已按去标记后比对通过——建议改成正文原文')
+    return mode, warns
+
+
+def add(pool, lib: str, table: str, **kw) -> dict:
+    c = connect(pool, lib)
+    now, day = _now(), _today()
+    actor = kw.get('actor') or 'AI'
+    topic = (kw.get('topic') or '').strip()
+    anchor = (kw.get('anchor') or '').strip()
+    src = (kw.get('source') or '').strip().replace('\\', '/')
+
+    if table == 'event':
+        if not kw.get('summary'):
+            raise SystemExit('✗ event 需要 --summary')
+        cur = c.execute(
+            'INSERT INTO event(lib,kind,summary,detail,source_path,evidence_path,created_at,day,actor) '
+            'VALUES(?,?,?,?,?,?,?,?,?)',
+            (lib, kw.get('kind') or '变更', kw['summary'], kw.get('detail') or '',
+             src, (kw.get('evidence_path') or '').strip(), now, day, actor))
+        c.commit()
+        rid = cur.lastrowid
+        c.close()
+        return {'table': 'event', 'id': rid, 'warn': []}
+
+    statement = (kw.get('statement') or kw.get('quote') or '').strip()
+    if not src:
+        raise SystemExit('✗ 缺 --from（出处文件）：DB 里每一行都要能回到 MD')
+    path, text = read_rel(pool, lib, src)
+    rel = path.relative_to(lib_path(pool, lib)).as_posix()
+    mode, warns = _check_common(lib, table, statement, rel, text, kw.get('quote') or statement)
+
+    if table == 'fact':
+        ct = (kw.get('claim_type') or '').strip()
+        if ct not in CLAIM_TYPES:
+            raise SystemExit(f'✗ --claim-type 必须是 {" / ".join(CLAIM_TYPES)} 之一（D9）')
+        if not topic:
+            raise SystemExit('✗ fact 需要 --topic（同一主题才排得出矛盾与关联）')
+        trust = (kw.get('trust') or 'T2').strip()
+        if trust not in TRUST_TIERS:
+            raise SystemExit('✗ --trust 必须是 T1 / T2 / T3')
+        if ct == '事实' and trust == 'T3':
+            raise SystemExit('✗ 自拟（T3）不得写成「事实」（G-15 / N-13）：改为 claim_type=判断，或补出处升到 T1/T2')
+        if ct == '预测' and not (kw.get('target_date') or '').strip():
+            raise SystemExit('✗ claim_type=预测 必须给 --target-date（否则永远挂"有效"）')
+        row = c.execute('SELECT * FROM fact WHERE topic=? AND statement=? AND status="有效"',
+                        (topic, statement)).fetchone()
+        if row:
+            if not kw.get('bump'):
+                raise SystemExit(
+                    f'✗ 已存在同一结论（fact#{row["id"]}，{row["source_path"]}）。\n'
+                    '  若是第二次独立验证，用 --bump 追加证据（evidence_count+1，不新增行，W-13）；'
+                    '  若是改了口径，先 --supersede 宣告旧条已推翻（W-07）。')
+            quotes = json.loads(row['quotes'] or '[]')
+            quotes.append({'quote': kw.get('quote') or statement, 'source': rel, 'at': now})
+            c.execute('UPDATE fact SET evidence_count=evidence_count+1, quotes=?, updated_at=? WHERE id=?',
+                      (json.dumps(quotes, ensure_ascii=False), now, row['id']))
+            c.commit()
+            c.close()
+            return {'table': 'fact', 'id': row['id'], 'action': 'bump',
+                    'evidence_count': row['evidence_count'] + 1, 'warn': warns}
+        quotes = json.dumps([{'quote': kw.get('quote') or statement, 'source': rel, 'at': now}],
+                            ensure_ascii=False)
+        cur = c.execute(
+            'INSERT INTO fact(lib,topic,statement,claim_type,trust_tier,holder,source_path,anchor,'
+            'evidence_count,quotes,target_date,confidence,status,match_mode,created_at,updated_at,actor) '
+            'VALUES(?,?,?,?,?,?,?,?,1,?,?,?,"有效",?,?,?,?)',
+            (lib, topic, statement, ct, trust, kw.get('holder') or '', rel, anchor, quotes,
+             (kw.get('target_date') or '').strip(), kw.get('confidence') or '', mode, now, now, actor))
+        c.commit()
+        rid = cur.lastrowid
+        c.close()
+        return {'table': 'fact', 'id': rid, 'action': 'insert', 'warn': warns}
+
+    if table == 'metric':
+        if not topic:
+            raise SystemExit('✗ metric 需要 --topic')
+        if not (kw.get('method') or '').strip():
+            raise SystemExit('✗ metric 必须写 --method（怎么测的），否则数字没有意义（W-04）')
+        cur = c.execute(
+            'INSERT INTO metric(lib,topic,name,value,unit,method,statement,source_path,anchor,'
+            'measured_at,match_mode,created_at,actor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (lib, topic, kw.get('name') or topic, kw.get('value'), kw.get('unit') or '',
+             kw['method'], statement, rel, anchor, kw.get('measured_at') or day, mode, now, actor))
+        c.commit()
+        rid = cur.lastrowid
+        c.close()
+        return {'table': 'metric', 'id': rid, 'warn': warns}
+
+    if table == 'todo':
+        code = (kw.get('code') or '').strip()
+        if code:
+            row = c.execute('SELECT * FROM todo WHERE lib=? AND code=? AND status NOT IN ("已完成","已取消")',
+                            (lib, code)).fetchone()
+            if row and not kw.get('force'):
+                raise SystemExit(f'✗ 已存在同一编号的未结待办（todo#{row["id"]}：{row["statement"][:40]}）')
+        cur = c.execute(
+            'INSERT INTO todo(lib,code,statement,priority,status,owner,due,source_path,anchor,'
+            'match_mode,created_at,updated_at,actor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (lib, code, statement, kw.get('priority') or 'B', kw.get('status') or '待办',
+             kw.get('owner') or '', kw.get('due') or '', rel, anchor, mode, now, now, actor))
+        c.commit()
+        rid = cur.lastrowid
+        c.close()
+        return {'table': 'todo', 'id': rid, 'warn': warns}
+
+    if table == 'artifact':
+        ap = (kw.get('path') or '').strip()
+        sha = ''
+        if ap:
+            fp = Path(ap)
+            if fp.is_file():
+                sha = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+            else:
+                warns.append(f'交付物路径不存在（D1）：{ap}')
+        cur = c.execute(
+            'INSERT INTO artifact(lib,name,path,sha256,bytes,note,source_path,created_at,actor) '
+            'VALUES(?,?,?,?,?,?,?,?,?)',
+            (lib, kw.get('name') or Path(ap).name or statement[:40], ap, sha,
+             Path(ap).stat().st_size if ap and Path(ap).is_file() else None,
+             kw.get('note') or statement[:120], rel, now, actor))
+        c.commit()
+        rid = cur.lastrowid
+        c.close()
+        return {'table': 'artifact', 'id': rid, 'warn': warns}
+
+    if table == 'contradiction':
+        lf, rf = kw.get('left'), kw.get('right')
+        for x in (lf, rf):
+            if not c.execute('SELECT 1 FROM fact WHERE id=?', (x,)).fetchone():
+                raise SystemExit(f'✗ contradiction 引用的事实不存在：fact#{x}')
+        kind = (kw.get('kind') or '待判')
+        if kind not in CONTRADICTION_KINDS:
+            raise SystemExit(f'✗ --kind 必须是 {" / ".join(CONTRADICTION_KINDS)} 之一')
+        if not topic:
+            raise SystemExit('✗ contradiction 需要 --topic')
+        cur = c.execute(
+            'INSERT INTO contradiction(lib,topic,left_fact,right_fact,kind,severity,status,arbiter,'
+            'note,source_path,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+            (lib, topic, lf, rf, kind, kw.get('severity') or '中', kw.get('status') or '待裁决',
+             kw.get('arbiter') or '', kw.get('note') or '', rel, now))
+        c.commit()
+        rid = cur.lastrowid
+        c.close()
+        return {'table': 'contradiction', 'id': rid, 'warn': warns}
+
+    c.close()
+    raise SystemExit(f'✗ 不认识的表：{table}（可选 fact / metric / todo / event / artifact / contradiction）')
+
+
+def retopic(pool, lib: str, fid: int, topic: str) -> dict:
+    """改主题词（只动分类，不动正文）。用于种子数据惯用词选错——这属于维护，不是改结论。"""
+    if not topic.strip():
+        raise SystemExit('✗ --topic 不能为空')
+    c = connect(pool, lib)
+    row = c.execute('SELECT * FROM fact WHERE id=?', (fid,)).fetchone()
+    if not row:
+        raise SystemExit(f'✗ fact#{fid} 不存在')
+    dup = c.execute('SELECT id FROM fact WHERE topic=? AND statement=? AND status="有效" AND id<>?',
+                    (topic, row['statement'], fid)).fetchone()
+    if dup:
+        raise SystemExit(f'✗ 目标主题下已有同一句话（fact#{dup["id"]}），改主题会撞唯一约束')
+    c.execute('UPDATE fact SET topic=?, updated_at=? WHERE id=?', (topic, _now(), fid))
+    c.commit()
+    c.close()
+    return {'id': fid, 'from': row['topic'], 'to': topic}
+
+
+def supersede(pool, lib: str, old_id: int, new_id: int, note: str = '') -> dict:
+
+    c = connect(pool, lib)
+    old = c.execute('SELECT * FROM fact WHERE id=?', (old_id,)).fetchone()
+    new = c.execute('SELECT * FROM fact WHERE id=?', (new_id,)).fetchone()
+    if not old or not new:
+        raise SystemExit('✗ 旧条或新条不存在')
+    if new['status'] != '有效':
+        raise SystemExit('✗ 新条不是「有效」状态，不能作为替代目标（D2）')
+    now = _now()
+    c.execute('UPDATE fact SET status="已推翻", superseded_by=?, supersede_note=?, updated_at=? WHERE id=?',
+              (new_id, note or f'由 fact#{new_id} 取代', now, old_id))
+    c.commit()
+    c.close()
+    return {'old': old_id, 'new': new_id}
+
+
+# ---------------------------------------------------------------- query
+PROTECTED = re.compile(r'^\s*(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum)\b', re.I)
+
+
+def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
+          status: str = '', grep: str = '', limit: int = 30) -> list[dict]:
+    c = connect(pool, lib)
+    if sql:
+        if PROTECTED.match(sql):
+            raise SystemExit('✗ db query 只允许 SELECT（写库只能走 db add，N-07）')
+        rows = [dict(r) for r in c.execute(sql).fetchall()][:limit]
+        c.close()
+        return rows
+    table = table if table in ('fact', 'metric', 'todo', 'event', 'artifact', 'contradiction') else 'fact'
+    where, args = ['lib=?'], [lib]
+    if topic and table in ('fact', 'metric', 'contradiction'):
+        where.append('topic LIKE ?')
+        args.append(f'%{topic}%')
+    if status and table in ('fact', 'todo', 'contradiction'):
+        where.append('status=?')
+        args.append(status)
+    if grep:
+        where.append('(statement LIKE ? OR ' + ('summary' if table == 'event' else 'statement') + ' LIKE ?)')
+        args += [f'%{grep}%', f'%{grep}%']
+    order = 'created_at DESC' if table != 'event' else 'created_at DESC'
+    q = f'SELECT * FROM {table} WHERE ' + ' AND '.join(where) + f' ORDER BY {order} LIMIT ?'
+    args.append(limit)
+    rows = [dict(r) for r in c.execute(q, args).fetchall()]
+    c.close()
+    return rows
+
+
+# ---------------------------------------------------------------- 文档索引
+def index_docs(pool, lib: str) -> dict:
+    p = lib_path(pool, lib)
+    c = connect(pool, lib)
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    n = 0
+    for f in p.rglob('*.md'):
+        if any(x in SKIP_DIRS for x in f.relative_to(p).parts):
+            continue
+        rel = f.relative_to(p).as_posix()
+        txt = f.read_text(encoding='utf-8', errors='replace')
+        title = next((l.lstrip('# ').strip() for l in txt.splitlines() if l.startswith('# ')), f.stem)
+        c.execute('INSERT INTO doc_index(lib,relpath,title,bytes,mtime,sha256,indexed_at) '
+                  'VALUES(?,?,?,?,?,?,?) ON CONFLICT(lib,relpath) DO UPDATE SET '
+                  'title=excluded.title,bytes=excluded.bytes,mtime=excluded.mtime,'
+                  'sha256=excluded.sha256,indexed_at=excluded.indexed_at',
+                  (lib, rel, title, f.stat().st_size,
+                   time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime)),
+                   hashlib.sha256(txt.encode('utf-8')).hexdigest()[:16], now))
+        n += 1
+    c.commit()
+    c.close()
+    return {'lib': lib, 'docs': n}
+
+
+# ---------------------------------------------------------------- check
+def _md_files(p: Path) -> list[Path]:
+    return [f for f in p.rglob('*.md') if not any(x in SKIP_DIRS for x in f.relative_to(p).parts)]
+
+
+def check_lib(pool, lib: str, day: str | None = None) -> dict:
+    p = lib_path(pool, lib)
+    dbp = p / '_db' / f'{lib}.db'
+    day = day or _today()
+    res = {'lib': lib, 'db': str(dbp), 'items': [], 'verdict': '合格', 'counts': {}}
+    if not dbp.exists():
+        res['items'].append(('G-07', '不合格', '库有内容但没有 `_db`，db 未初始化'))
+        res['verdict'] = '不合格'
+        return res
+
+    c = connect(pool, lib)
+    add = res['items'].append
+
+    facts = [dict(r) for r in c.execute('SELECT * FROM fact WHERE lib=?', (lib,)).fetchall()]
+    metrics = [dict(r) for r in c.execute('SELECT * FROM metric WHERE lib=?', (lib,)).fetchall()]
+    todos = [dict(r) for r in c.execute('SELECT * FROM todo WHERE lib=?', (lib,)).fetchall()]
+    events = [dict(r) for r in c.execute('SELECT * FROM event WHERE lib=?', (lib,)).fetchall()]
+    arts = [dict(r) for r in c.execute('SELECT * FROM artifact WHERE lib=?', (lib,)).fetchall()]
+    cons = [dict(r) for r in c.execute('SELECT * FROM contradiction WHERE lib=?', (lib,)).fetchall()]
+    res['counts'] = {'fact': len(facts), 'metric': len(metrics), 'todo': len(todos),
+                     'event': len(events), 'artifact': len(arts), 'contradiction': len(cons)}
+
+    md_cache: dict[str, str] = {}
+
+    def md(rel: str) -> str:
+        if rel not in md_cache:
+            f = p / rel
+            md_cache[rel] = f.read_text(encoding='utf-8', errors='replace') if f.is_file() else ''
+        return md_cache[rel]
+
+    # --- D 系列
+    for f in facts:
+        if not (p / f['source_path']).is_file():
+            add(('D1', '不合格', f'fact#{f["id"]} 出处不存在：{f["source_path"]}'))
+        if not f['statement'].strip() or not f['claim_type'].strip() or not f['topic'].strip():
+            add(('D6', '不合格', f'fact#{f["id"]} 必填字段为空'))
+        if CRED_PAT.search(f['statement']):
+            add(('D7', '不合格', f'fact#{f["id"]} 疑似含凭证'))
+        if f['claim_type'] not in CLAIM_TYPES:
+            add(('D9', '不合格', f'fact#{f["id"]} claim_type 非法：{f["claim_type"]}'))
+        if f['status'] == '已推翻':
+            if not f['superseded_by']:
+                add(('D2', '不合格', f'fact#{f["id"]} 已推翻但没填 superseded_by'))
+            else:
+                tgt = c.execute('SELECT status FROM fact WHERE id=?', (f['superseded_by'],)).fetchone()
+                if not tgt or tgt['status'] != '有效':
+                    add(('D2', '不合格', f'fact#{f["id"]} 的 superseded_by 指向无效行'))
+        if f['claim_type'] == '事实' and f['trust_tier'] == 'T3':
+            add(('G-15', '不合格', f'fact#{f["id"]} 自拟(T3)被写成「事实」'))
+        if f['claim_type'] not in ('事实', '判断', '预测', '直觉'):
+            continue
+        mode = find_quote(md(f['source_path']), f['statement'])
+        if not mode:
+            add(('D8', '不合格', f'fact#{f["id"]} 在 MD 中找不到逐字原文：{f["statement"][:30]}'))
+    for m in metrics:
+        if not (p / m['source_path']).is_file():
+            add(('D1', '不合格', f'metric#{m["id"]} 出处不存在：{m["source_path"]}'))
+        if not m['method'].strip():
+            add(('D6', '不合格', f'metric#{m["id"]} 缺 method（怎么测的）'))
+
+    # --- G 系列
+    live = [f for f in facts if f['status'] == '有效']
+    seen = {}
+    for f in live:
+        k = (f['topic'], f['statement'])
+        if k in seen:
+            add(('G-09', '需补正', f'重复结论：fact#{seen[k]} 与 fact#{f["id"]}'))
+        seen[k] = f['id']
+
+    for f in live:
+        if f['claim_type'] == '预测' and f['target_date'] and f['target_date'] < day:
+            add(('G-14', '需补正', f'fact#{f["id"]} 预测已过期（{f["target_date"]}）仍为「有效」'))
+        if f['evidence_count'] != len(json.loads(f['quotes'] or '[]')):
+            add(('G-14', '需补正', f'fact#{f["id"]} evidence_count 与 quotes 条数不一致'))
+
+    for con in cons:
+        if not con['status'].strip():
+            add(('G-13', '不合格', f'contradiction#{con["id"]} status 为空'))
+        if not con['arbiter'].strip():
+            add(('G-13', '提示', f'contradiction#{con["id"]} 待裁决（无裁决人）'))
+
+    # 矛盾遗漏：同 topic 下两条有效 fact 出现互斥词，且未登记
+    POL = (('启用', '停用'), ('支持', '不支持'), ('能', '不能'), ('有', '没有'), ('是', '不是'))
+    by_topic: dict[str, list[dict]] = {}
+    for f in live:
+        by_topic.setdefault(f['topic'], []).append(f)
+    for topic, lst in by_topic.items():
+        if len(lst) < 2:
+            continue
+        ids = {f['id'] for f in lst}
+        registered = {x for con in cons for x in (con['left_fact'], con['right_fact']) if x in ids}
+        for a, b2 in POL:
+            if any(a in f['statement'] and b2 not in f['statement'] for f in lst) and \
+               any(b2 in f['statement'] and a not in f['statement'] for f in lst):
+                if not registered:
+                    add(('G-13', '提示', f'topic「{topic}」疑似互斥却未登记 contradiction（词对 {a}/{b2}），待人工/AI 判定'))
+                break
+
+    if not (p / '_db').is_dir():
+        add(('G-07', '不合格', '缺 _db 目录'))
+    if len(_md_files(p)) >= 5 and not facts and not todos:
+        add(('G-07', '不合格', f'库有 {len(_md_files(p))} 篇文档，但 fact 与 todo 全空（空转）'))
+
+    sv = _meta_get(c, 'schema_version', '')
+    if sv != SCHEMA_VERSION:
+        add(('G-11', '不合格', f'schema_version={sv or "缺失"}，工具版本={SCHEMA_VERSION}'))
+
+    # 留痕 / event 对照
+    logf = Path(pool).resolve() / '_AI助手信息' / '工作留痕' / f'{day}.md'
+    log_txt = logf.read_text(encoding='utf-8', errors='replace') if logf.is_file() else ''
+    touched, recent = 0, 0
+    for f in _md_files(p):
+        mt = time.strftime('%Y-%m-%d', time.localtime(f.stat().st_mtime))
+        if mt == day:
+            touched += 1
+    today_events = [e for e in events if e['day'] == day]
+    if touched and lib not in log_txt:
+        add(('G-01', '不合格', f'今天有 {touched} 篇被改，但当日留痕里没有「{lib}」'))
+    if lib in log_txt and not today_events:
+        add(('G-02', '不合格', '当日留痕提到本库，但 event 今天 0 行'))
+    if touched and not today_events:
+        add(('G-12', '不合格', f'今天有 {touched} 篇变更，event 为 0（空转）'))
+
+    # 更正必须留推翻记录
+    has_zheng = any('更正于' in md(f.relative_to(p).as_posix()) for f in _md_files(p)[:200])
+    if has_zheng and not any(f['status'] == '已推翻' for f in facts):
+        add(('G-03', '不合格', '正文出现「更正于」，但没有任何「已推翻」的 fact（旧结论没登记推翻）'))
+
+    # 08 实测数字 / metric
+    hit08 = 0
+    for f in p.glob('08_*/*.md'):
+        if re.search(r'(实测|耗时|共)\s*[0-9.]+\s*(秒|ms|MB|KB|篇|条)', f.read_text(encoding='utf-8', errors='replace')):
+            hit08 += 1
+    if hit08 and not metrics:
+        add(('G-04', '需补正', f'08 篇有 {hit08} 处实测数字，但 metric 表 0 行'))
+
+    # 11 台账 / artifact
+    t11 = p / '11_项目成果'
+    if t11.is_dir():
+        rows11 = sum(1 for f in t11.rglob('*.md')
+                     for ln in f.read_text(encoding='utf-8', errors='replace').splitlines()
+                     if re.match(r'^\|\s*D\d+', ln))
+        if rows11 and not arts:
+            add(('G-06', '需补正', f'11 台账有 {rows11} 行成果，但 artifact 表 0 行'))
+
+    # 豁免
+    for m in re.finditer(r'【豁免申请】\s*(EX-\d{8}-\d+)', log_txt):
+        ex = m.group(1)
+        t04 = next(iter(p.glob('00_*/*00-4*.md')), None)
+        body = t04.read_text(encoding='utf-8', errors='replace') if t04 and t04.is_file() else ''
+        if ex not in body:
+            add(('G-10', '不合格', f'留痕有豁免 {ex}，但 00-4 没有 E 类行'))
+
+    # 体量与保真率
+    k3 = 1.0
+    if facts:
+        ok = sum(1 for f in facts if find_quote(md(f['source_path']), f['statement']))
+        k3 = ok / len(facts)
+    k6 = (sum(1 for f in facts if f['claim_type'].strip()) / len(facts)) if facts else 1.0
+    res['kpi'] = {'K3_投影保真率': round(k3, 3), 'K6_类型完整率': round(k6, 3)}
+    c.close()
+
+    bad = [i for i in res['items'] if i[1] == '不合格']
+    fix = [i for i in res['items'] if i[1] == '需补正']
+    res['verdict'] = '不合格' if bad else ('需补正' if fix else '合格')
+    return res
+
+
+def check_pool(pool, libs: list[str] | None = None, day: str | None = None) -> list[dict]:
+    root = Path(pool).resolve()
+    names = libs or [d.name for d in sorted(root.iterdir())
+                     if d.is_dir() and not d.name.startswith(('_', '.'))]
+    return [check_lib(pool, n, day) for n in names]
+
+
+# ---------------------------------------------------------------- export
+def export_lib(pool, lib: str) -> dict:
+    p = lib_path(pool, lib)
+    out = p / '_db' / 'export'
+    out.mkdir(parents=True, exist_ok=True)
+    c = connect(pool, lib)
+    n = 0
+    for table in ('fact', 'metric', 'todo', 'event', 'artifact', 'contradiction'):
+        rows = c.execute(f'SELECT * FROM {table} WHERE lib=?', (lib,)).fetchall()
+        fp = out / f'{table}.csv'
+        with fp.open('w', encoding='utf-8-sig', newline='') as fh:
+            if rows:
+                w = csv.DictWriter(fh, fieldnames=rows[0].keys())
+                w.writeheader()
+                for r in rows:
+                    w.writerow(dict(r))
+            else:
+                fh.write('（空）\n')
+        n += len(rows)
+    c.close()
+    (out / 'README.md').write_text(
+        f'# `{lib}` 数据副本（{_today()}）\n\n'
+        '由 `python pool.py db export` 生成。**只读快照**，不要手改；'
+        '真正的数据在 `../' + lib + '.db`。换机或误删时用它核对、重建。\n', encoding='utf-8')
+    return {'lib': lib, 'out': str(out), 'rows': n}
