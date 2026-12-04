@@ -19,6 +19,7 @@ KEY = re.compile(r'决定|改为|不再|必须|不允许|禁止|一律|只能|�
 BAD = re.compile(r'标注规则|溯源编号|├|└|│|http|详见|见 \.\.|^\d|^\|')
 SKIP = {'_db', '_AI助手信息', '_提案', '_incoming', 'node_modules'}
 HEAD2 = re.compile(r'^##\s*([0-9]+(?:\.[0-9]+)*|[A-Za-z]+\d+[\w\-]*)\s*[\.．·、]?')
+HEAD_TXT = re.compile(r'^#{1,4}\s*(.+?)\s*$')
 
 
 def _cells(line: str):
@@ -58,26 +59,36 @@ def sentences(line: str):
         part = part.strip().strip('|').strip()
         part = re.sub(r'\s+', ' ', part)
         if 20 <= len(part) <= 150 and KEY.search(part) and not BAD.search(part):
+            if part.endswith('：') or part.endswith(':'):
+                continue        # "以下几件事："这种是引子，不是结论
             yield part
 
-
 def scan(lib_root: Path, per_doc: int = 4):
-    out = []
+    out, seen_stmt = [], set()
     for f in sorted(lib_root.rglob('*.md')):
         rel = f.relative_to(lib_root)
         if any(p in SKIP or p.startswith('.') for p in rel.parts):
             continue
         text = f.read_text(encoding='utf-8', errors='replace')
-        anchor, n = '', 0
+        anchor, n, fence = '', 0, False
         topic = rel.parts[0].split('_', 1)[-1] if len(rel.parts) > 1 else '概览'
         for line in text.splitlines():
-            m = HEAD2.match(line.strip())
-            if m:
-                anchor = m.group(1)
+            ls = line.strip()
+            if ls.startswith('```') or ls.startswith('~~~'):
+                fence = not fence
                 continue
-            if line.startswith('#'):
+            if fence:
+                continue
+            if ls.startswith('#'):
+                m = HEAD_TXT.match(ls)
+                if m:
+                    # anchor 取标题原文（去掉编号），不要只留"1.2"这种，回原文时找不到
+                    anchor = re.sub(r'^[0-9]+(\.[0-9]+)*[\.、·]?\s*', '', m.group(1)).strip()[:28]
                 continue
             for s in sentences(line):
+                if s in seen_stmt:
+                    continue
+                seen_stmt.add(s)
                 out.append({'topic': topic, 'source': rel.as_posix(),
                             'anchor': anchor, 'statement': s})
                 n += 1
@@ -105,14 +116,19 @@ def scan_kw(lib_root: Path, kws, per_kw: int = 2):
         if any(p in SKIP or p.startswith('.') for p in rel.parts):
             continue
         text = f.read_text(encoding='utf-8', errors='replace')
-        anchor = ''
+        anchor, fence = '', False
         topic = rel.parts[0].split('_', 1)[-1] if len(rel.parts) > 1 else '概览'
         for line in text.splitlines():
-            m = HEAD2.match(line.strip())
-            if m:
-                anchor = m.group(1)
+            ls = line.strip()
+            if ls.startswith('```') or ls.startswith('~~~'):
+                fence = not fence
                 continue
-            if line.startswith('#'):
+            if fence:
+                continue
+            if ls.startswith('#'):
+                m = HEAD_TXT.match(ls)
+                if m:
+                    anchor = re.sub(r'^[0-9]+(\.[0-9]+)*[\.、·]?\s*', '', m.group(1)).strip()[:28]
                 continue
             for kw in kws:
                 if cnt[kw] >= per_kw or kw not in line:

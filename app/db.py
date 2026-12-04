@@ -420,6 +420,11 @@ def add(pool, lib: str, table: str, **kw) -> dict:
 
     if table == 'fact':
         ct = (kw.get('claim_type') or '').strip()
+        st = (kw.get('status') or '').strip()
+        if st and st != '有效':
+            # 写口只产"有效"条目；作废必须走 supersede（留旧条 + superseded_by），
+            # 否则"已推翻"的结论会带着自己的 id 出现在检索里，等于手工改写历史。
+            raise SystemExit('✗ fact 只能写「有效」；要作废旧条请用 db supersede --old <id> --new <id>')
         if ct not in CLAIM_TYPES:
             raise SystemExit(f'✗ --claim-type 必须是 {" / ".join(CLAIM_TYPES)} 之一（D9）')
         if not topic:
@@ -821,6 +826,15 @@ def _extract_terms(pool, lib: str, q: str, extra: list[str]) -> list[str]:
         if len(terms) >= 8:
             break
     if not terms and cands:
+        # 「推送助手」这类库：主题词本身就高频（「推送」出现 26 次），被"≥5 次即虚词"规则判死后
+        # 整句一个词都抽不出来 → 明明有 105 条事实却报 L0。主题词不该和虚词一起被丢。
+        # 兜底只放出现 ≥2 次的 2 字片段（长片段此时已确认计数为 0），最多 2 个，且必须过 STOPW。
+        two = [c2 for c2 in cands if c2[0] == 2 and c2[2] >= 2]
+        for _, frag, _ in sorted(two, key=lambda x: -x[2])[:2]:
+            if frag not in seen:
+                seen.add(frag)
+                terms.append(frag)
+    if not terms and cands:
         # 全被判成虚词时，只放"确实出现在数值表名里"的词（如「端口」）。
         # 泛词一律不放，否则负向题会被硬凑出假答案，违背 P17 的"宁可空手"。
         c = connect(pool, lib)
@@ -849,9 +863,12 @@ def _search(pool, lib, terms: list[str], limit: int = 5) -> list[dict]:
             d['_table'] = 'fact'
             d['_score'] = bag.get(('fact', d['id']), {'_score': 0, '_hit': 0})['_score']
             d['_hit'] = bag.get(('fact', d['id']), {'_score': 0, '_hit': 0})['_hit'] + 1
+            # 长枚举（表格单元格、多项并列）也算"命中"，但它几乎不会是对某一条问句的回答；
+            # 给短句一个结论性加权，避免 100+ 字的清单把真正的短结论挤下去（点巡检那类问法实测）。
             d['_score'] += (3 if t in (d.get('topic') or '') else 0) + \
                            (2 if t in (d.get('statement') or '') else 0) + \
-                           (1 if t in (d.get('quotes') or '') else 0)
+                           (1 if t in (d.get('quotes') or '') else 0) + \
+                           (2 if len(d.get('statement') or '') <= 80 else 0)
             bag[('fact', d['id'])] = d
         # 数值表：写进 metric 的数字必须能被问出来，否则等于没迁（P27）
         for r in c.execute(
@@ -1386,6 +1403,15 @@ def _md_files(p: Path) -> list[Path]:
     return [f for f in p.rglob('*.md') if not any(x in SKIP_DIRS for x in f.relative_to(p).parts)]
 
 
+def _is_generated(f: Path) -> bool:
+    """工具生成的文档（00-7 等带 generated-by 标记）：不算"人改了正文"。"""
+    try:
+        t = f.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    return 'generated-by: pool.py' in t
+
+
 def check_lib(pool, lib: str, day: str | None = None) -> dict:
     p = lib_path(pool, lib)
     dbp = p / '_db' / f'{lib}.db'
@@ -1516,6 +1542,10 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
     log_txt = logf.read_text(encoding='utf-8', errors='replace') if logf.is_file() else ''
     touched, recent = 0, 0
     for f in _md_files(p):
+        if _is_generated(f):
+            # 00-7 这类工具生成的文档每天都会被重刷，把它算成"有人改了正文"会让每个库
+            # 天天报 G-01/G-12（喊久了自己就麻木了，机制等于没有）。只管人工写的内容。
+            continue
         mt = time.strftime('%Y-%m-%d', time.localtime(f.stat().st_mtime))
         if mt == day:
             touched += 1
@@ -1527,8 +1557,15 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
     if touched and not today_events:
         add(('G-12', '不合格', f'今天有 {touched} 篇变更，event 为 0（空转）'))
 
-    # 更正必须留推翻记录
-    has_zheng = any('更正于' in md(f.relative_to(p).as_posix()) for f in _md_files(p)[:200])
+    # 更正必须留推翻记录（"更正于 <日期>"这种真更正才算；规则说明里引用的那句话不算）
+    has_zheng = False
+    for f in _md_files(p)[:200]:
+        if _is_generated(f):
+            continue
+        t = md(f.relative_to(p).as_posix())
+        if re.search(r'更正于\s*(?:\d{4}|20\d\d[-./年])', t) or '已推翻' in t:
+            has_zheng = True
+            break
     if has_zheng and not any(f['status'] == '已推翻' for f in facts):
         add(('G-03', '不合格', '正文出现「更正于」，但没有任何「已推翻」的 fact（旧结论没登记推翻）'))
 

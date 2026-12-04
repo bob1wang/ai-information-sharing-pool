@@ -583,7 +583,8 @@ def cmd_db(args):
                       value=args.value, unit=args.unit, method=args.method, name=args.name,
                       path=args.path, note=args.note, evidence_path=args.evidence_path,
                       left=args.left, right=args.right, severity=args.severity,
-                      arbiter=args.arbiter, bump=args.bump, force=args.force)
+                      arbiter=args.arbiter, bump=args.bump, force=args.force,
+                      status=args.status)
         tag = {'insert': '已写入', 'bump': f'证据累加（现 {r.get("evidence_count")} 条）'}.get(r.get('action'), '已写入')
         print(f'✓ {r["table"]}#{r["id"]} {tag}  {lib}/_db/{lib}.db')
         for w in r.get('warn') or []:
