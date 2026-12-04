@@ -622,6 +622,7 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
 
         def _score(r: dict) -> int:
             s = 0
+            st = r.get('statement') or r.get('summary') or ''
             for t in terms:
                 if t in (r.get('topic') or '') or t in (r.get('name') or ''):
                     s += 3
@@ -629,6 +630,13 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
                     s += 2
                 if t in (r.get('quotes') or '') or t in (r.get('note') or ''):
                     s += 1
+            # 结论句的形状分：原子句加分、清单词堆与长段落减分（P16 副作用治理）
+            if 16 <= len(st) <= 60:
+                s += 2
+            if st.count('、') >= 3:
+                s -= 2
+            if st.count('。') >= 2 or len(st) > 120:
+                s -= 1
             return s
 
         rows.sort(key=lambda r: (-_score(r), -(r.get('id') or 0)))

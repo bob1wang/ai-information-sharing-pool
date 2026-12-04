@@ -15,15 +15,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import db as dbm  # noqa: E402
 
 KEY = re.compile(r'决定|改为|不再|必须|不允许|禁止|一律|只能|已推翻|更正|上限|唯一数据源|'
-                 r'铁律|替代|回滚|缺失|纠缠|冲突|未实现')
+                 r'铁律|替代|回滚|缺失|纠缠|冲突|未实现|判定|口径|为准|_judge|准绳|只认')
 BAD = re.compile(r'标注规则|溯源编号|├|└|│|http|详见|见 \.\.|^\d|^\|')
 SKIP = {'_db', '_AI助手信息', '_提案', '_incoming', 'node_modules'}
 HEAD2 = re.compile(r'^##\s*([0-9]+(?:\.[0-9]+)*|[A-Za-z]+\d+[\w\-]*)\s*[\.．·、]?')
 
 
+def _cells(line: str):
+    """表格行 → 各单元格原文（跳过空列与 |---|---| 分隔列）。"""
+    parts = line.strip().strip('|').split('|')
+    out = []
+    for p in parts:
+        c = p.strip()
+        if not c or re.fullmatch(r':?-{2,}:?', c):
+            continue
+        out.append(c)
+    return out
+
+
+def _tidy(s: str) -> str:
+    s = s.replace('**', '').replace('<u>', '').replace('</u>', '').replace('`', '')
+    s = re.sub(r'\[S[^\]\[]*\]', '', s).replace('[自拟]', '')
+    return re.sub(r'\s+', ' ', s).strip()
+
+
 def sentences(line: str):
-    s = line.strip().lstrip('>').strip()
-    s = re.sub(r'^\s*[-*+]\s+', '', s)
+    raw = line.strip().lstrip('>').strip()
+    # 表格行：整行会被"｜分隔"污染，改为按单元格摘结论（P16）
+    if raw.startswith('|'):
+        for cell in _cells(raw):
+            c = _tidy(cell)
+            if 12 <= len(c) <= 150 and KEY.search(c):
+                yield c
+        return
+    s = re.sub(r'^\s*[-*+]\s+', '', raw)
     s = s.replace('**', '').replace('<u>', '').replace('</u>', '').replace('`', '')
     s = re.sub(r'\[S[^\]\[]*\]', '', s)
     s = s.replace('[自拟]', '')
