@@ -617,7 +617,10 @@ def cmd_db(args):
             print('DB 无条目，原文兜底：')
             print('  ' + r['fallback'].replace('\n', '\n  '))
         else:
-            print('库里没有这条记录（L0）—— 不许编。')
+            if r.get('empty_lib'):
+                print('这个库还没迁数据——不是"原文没有"，别当成结论。')
+            else:
+                print('库里没有这条记录（L0）—— 不许编。')
         if r['nearest']:
             print('最接近：' + '；'.join(f'{x["doc"]}({x["hits"]}词)' for x in r['nearest']))
         if r['note']:

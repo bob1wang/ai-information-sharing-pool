@@ -868,6 +868,9 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
 
     c = connect(pool, lib)
     al = [dict(r) for r in c.execute("SELECT spoken,canon FROM alias WHERE lib=?", (lib,)).fetchall()]
+    n_fact = c.execute("SELECT COUNT(*) FROM fact WHERE lib=?", (lib,)).fetchone()[0]
+    n_metric = c.execute("SELECT COUNT(*) FROM metric WHERE lib=?", (lib,)).fetchone()[0]
+    n_alias = len(al)
     hist = []
     if use_log:
         for r in c.execute("SELECT * FROM qa_log WHERE lib=? ORDER BY id DESC LIMIT 60", (lib,)).fetchall():
@@ -967,8 +970,15 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
             res['fallback'] = '\n'.join(lines[a:b]).strip()[:800]
             res['note'] = f'DB 无条目，读原文定位到 {rel}（命中 {n} 个词）'
         else:
-            res['layer'] = 'L0-无记录'
-            res['note'] = '三层都没找到，必须如实说“库里没有”，并交代查过的词'
+            if n_fact == 0 and n_metric == 0:
+                # 空库的 L0 与"原文确实没有"的 L0 长得一样，AI 接手时最容易误判（P31）
+                res['layer'] = 'L0-空库'
+                res['empty_lib'] = True
+                res['note'] = (f'⚠️ 这个库还没迁数据（fact=0 / metric=0 / alias={n_alias}），'
+                               '不代表原文里没有。先按规范补 seed，再来问。')
+            else:
+                res['layer'] = 'L0-无记录'
+                res['note'] = '三层都没找到，必须如实说“库里没有”，并交代查过的词'
 
     if use_log:
         c = connect(pool, lib)
