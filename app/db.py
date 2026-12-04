@@ -283,6 +283,7 @@ def read_rel(pool, lib: str, rel: str) -> tuple[Path, str]:
     raise SystemExit(f'✗ 出处文件不存在：{rel}\n  应写成相对本库的路径，如 04_关键决策/04-1_关键决策.md')
 
 
+_DEFN = re.compile(r'唯一数据源|为准|一律|默认|上限|必须|禁止|不允许|只能|口径|规则|定义')
 _STOP = {'的', '了', '吗', '呢', '是', '有', '在', '和', '与', '怎么', '什么', '哪些', '多少',
          '如何', '为什么', '那个', '这个', '一个', '可以', '能', '要', '还', '都', '用', '做',
          '过', '里', '上', '下', '为', '以', '对', '把', '被', '就', '也', '很', '太'}
@@ -603,13 +604,21 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
             'artifact': ('name', 'note', 'path'),
             'contradiction': ('topic', 'note'),
         }.get(table, ('statement',))
-        terms = [t for t in re.split(r'[\s,，、]+', grep.strip())
-                 if len(t) >= 2 and t not in _STOP]
-        if terms:
-            groups = []
-            for t in terms:
-                groups.append('(' + ' OR '.join(f'{col} LIKE ?' for col in cols) + ')')
-                args += [f'%{t}%'] * len(cols)
+        # 词组分隔：逗号/顿号=同时出现（AND）；竖线=任选其一（OR，同义词扩展用）
+        groups, terms = [], []
+        for chunk in re.split(r'[,，、]', grep.strip()):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            alts = [a.strip() for a in chunk.split('|') if a.strip() and a.strip() not in _STOP]
+            alts = [a for a in alts if len(a) >= 2]
+            if not alts:
+                continue
+            terms += alts
+            groups.append('(' + ' OR '.join(
+                ' OR '.join(f'{col} LIKE ?' for col in cols) for _a in alts) + ')')
+            args += [f'%{a}%' for a in alts for _c in cols]
+        if groups:
             where.append('(' + ' AND '.join(groups) + ')')
     order = 'created_at DESC' if table != 'event' else 'created_at DESC'
     q = f'SELECT * FROM {table} WHERE ' + ' AND '.join(where) + f' ORDER BY {order} LIMIT ?'
@@ -637,6 +646,12 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
                 s -= 2
             if st.count('。') >= 2 or len(st) > 120:
                 s -= 1
+            # 定义句优先：流水记录只是"提到某个词"，定义句才是"说清某个词"（P23）
+            if _DEFN.search(st):
+                s += 3
+            low = st.lower()
+            if any(low.startswith(t.lower()) for t in terms):
+                s += 2
             return s
 
         rows.sort(key=lambda r: (-_score(r), -(r.get('id') or 0)))

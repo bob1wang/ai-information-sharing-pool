@@ -35,6 +35,7 @@ def main():
     T = {}
     tot = {'A': 0, 'B': 0, 'C': 0, 'Cn': 0, 'Ai': 0, 'Bi': 0, 'Ci': 0}
     missB, missC, invalid = [], [], []
+    ORFIX = []
 
     def bump(typ, key, val=1):
         d = T.setdefault(typ, {'A': 0, 'B': 0, 'C': 0, 'Cn': 0, 'n': 0})
@@ -70,10 +71,20 @@ def main():
                 b_rows = dbm.query(pool, lib, table='fact', grep=kw, limit=10)
                 b_hit, b_in = (len(b_rows) == 0), 1
             else:
-                b_rows = dbm.query(pool, lib, table='fact', grep=kw, limit=5)
+                b_rows = dbm.query(pool, lib, table='fact', grep=kw, limit=10)
                 hit_row = next((x for x in b_rows
                                 if g in dbm.strip_md(dbm.norm((x.get('statement') or '') +
                                                               (x.get('quotes') or '')))), None)
+                if hit_row is None and (r.get('kw2') or '').strip():
+                    # 首轮没命中就按同义词再查一次——AI 实际就是这么做的
+                    b_rows = dbm.query(pool, lib, table='fact',
+                                       grep=kw + '|' + r['kw2'].strip(), limit=10)
+                    hit_row = next((x for x in b_rows
+                                    if g in dbm.strip_md(dbm.norm((x.get('statement') or '') +
+                                                                  (x.get('quotes') or '')))), None)
+                    if hit_row is not None:
+                        b_in = 0
+                        ORFIX.append((i, q, r['kw2'].strip()))
                 b_hit = hit_row is not None
                 if b_hit:
                     try:
@@ -132,6 +143,8 @@ def main():
         print(f'\n题目失效 {len(invalid)}：' + '；'.join(f'#{i} {q}' for i, q, _ in invalid))
     if missB:
         print(f'\nB 未命中 {len(missB)}：' + '；'.join(f'#{i}' for i, *_ in missB))
+    if ORFIX:
+        print(f'\n靠同义词二次命中 {len(ORFIX)}：' + '；'.join(f'#{i}({k})' for i, q, k in ORFIX))
     if missC:
         print(f'\nC 未命中 {len(missC)}：')
         for i, q, layer, terms in missC:
