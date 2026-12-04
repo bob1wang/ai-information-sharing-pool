@@ -1045,6 +1045,159 @@ def brief(pool, lib: str, recent: int = 5) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- 回写入口（batch / touch / gap）
+# 红线：不许改 statement（改口径走 supersede）、不许删（只能作废）、单次新增有上限、
+#      每条都必须带 source + anchor 且逐字命中原文（D8）。这三条命令是给"AI 自己判断该回写"用的。
+
+BATCH_MAX = 12
+FACT_COLS = ('topic', 'statement', 'source', 'anchor', 'claim_type', 'trust')
+METRIC_COLS = ('topic', 'name', 'value', 'unit', 'method', 'statement', 'source', 'anchor')
+
+
+def _validate(pool, lib, table, kw) -> tuple[str, list]:
+    """不落库，只做 add 会做的那套校验（供 --dry-run 用）。"""
+    src = (kw.get('source') or '').strip().replace('\\', '/')
+    statement = (kw.get('statement') or kw.get('quote') or '').strip()
+    if not src:
+        raise SystemExit('✗ 缺 source（每条都要能回到 MD）')
+    path, text = read_rel(pool, lib, src)
+    rel = path.relative_to(lib_path(pool, lib)).as_posix()
+    mode, warns = _check_common(lib, table, statement, rel, text, kw.get('quote') or statement)
+    if table == 'fact':
+        if (kw.get('claim_type') or '') not in CLAIM_TYPES:
+            raise SystemExit('✗ claim_type 必须是 ' + ' / '.join(CLAIM_TYPES))
+        if not kw.get('topic'):
+            raise SystemExit('✗ 缺 topic')
+        if (kw.get('trust') or 'T2') not in TRUST_TIERS:
+            raise SystemExit('✗ trust 必须是 T1 / T2 / T3')
+    elif table == 'metric':
+        if not kw.get('topic'):
+            raise SystemExit('✗ 缺 topic')
+        if not (kw.get('method') or '').strip():
+            raise SystemExit('✗ metric 缺 method（怎么测的）')
+        if kw.get('value') in (None, ''):
+            raise SystemExit('✗ metric 缺 value')
+    return rel, warns
+
+
+def read_batch_file(path, table: str) -> list[dict]:
+    """读批量清单（TSV/CSV）：首行是表头就用表头，否则按固定列序。"""
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(f'✗ 找不到清单文件：{p}')
+    text = p.read_text(encoding='utf-8-sig')
+    lines = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith('#')]
+    if not lines:
+        raise SystemExit('✗ 清单是空的')
+    sep = '\t' if '\t' in lines[0] else ','
+    first = [x.strip().lower() for x in lines[0].split(sep)]
+    cols = FACT_COLS if table == 'fact' else METRIC_COLS
+    if first[0] in ('topic', '主题'):
+        cols, body = tuple(first), lines[1:]
+    else:
+        body = lines
+    rows = []
+    for i, l in enumerate(body, 1):
+        cells = [x.strip() for x in l.split(sep)]
+        d = {}
+        for j, c in enumerate(cols):
+            d[c] = cells[j] if j < len(cells) else ''
+        if table == 'metric' and d.get('value') not in ('', None):
+            try:
+                d['value'] = float(d['value'])
+            except ValueError:
+                raise SystemExit(f'✗ 第 {i} 行的 value 不是数字：{d["value"]}')
+        d['_line'] = i
+        rows.append(d)
+    return rows
+
+
+def batch(pool, lib: str, path, table: str = 'fact', dry_run: bool = False,
+          max_rows: int = BATCH_MAX, actor: str = 'AI') -> dict:
+    rows = read_batch_file(path, table)
+    if len(rows) > max_rows:
+        raise SystemExit(f'✗ 一次最多 {max_rows} 条（防灌库）。拆成几次，或显式 --max {len(rows)}')
+    ok, fail = [], []
+    for r in rows:
+        kw = {k: v for k, v in r.items() if k != '_line'}
+        kw['actor'] = actor
+        try:
+            if dry_run:
+                rel, warns = _validate(pool, lib, table, kw)
+                ok.append({'line': r['_line'], 'source': rel, 'warn': warns})
+            else:
+                res = add(pool, lib, table, **kw)
+                ok.append({'line': r['_line'], 'id': res['id'],
+                           'action': res.get('action', 'insert'), 'warn': res.get('warn') or []})
+        except SystemExit as e:
+            fail.append({'line': r['_line'], 'msg': str(e).strip()})
+        except Exception as e:                     # 单行出错不拖垮整批
+            fail.append({'line': r['_line'], 'msg': f'{type(e).__name__}: {e}'})
+    ins = [x for x in ok if x.get('action') == 'insert']
+    if ins and not dry_run:                        # 写库就留一条 event，否则 db check 的 G-12 会判"空转"
+        c = connect(pool, lib)
+        c.execute('INSERT INTO event(lib,kind,summary,detail,source_path,evidence_path,created_at,day,actor) '
+                  'VALUES(?,?,?,?,?,?,?,?,?)',
+                  (lib, '回写', f'批量回写 {table} {len(ins)} 条（AI 自判时机）',
+                   '新增：' + '、'.join(f'#{x["id"]}' for x in ins),
+                   '（批量回写，来源见各条 source_path）', '', _now(), _today(), actor))
+        c.commit()
+        c.close()
+    return {'table': table, 'dry_run': dry_run, 'ok': ok, 'fail': fail, 'total': len(rows)}
+
+
+def touch(pool, lib: str, fid: int, quote: str = '', source: str = '') -> dict:
+    """同一条结论又被独立验证一次：证据 +1，不新增行（比 add --bump 省事，不用重抄 statement）。"""
+    c = connect(pool, lib)
+    row = c.execute('SELECT * FROM fact WHERE id=? AND lib=?', (fid, lib)).fetchone()
+    if not row:
+        c.close()
+        raise SystemExit(f'✗ {lib} 里没有 fact#{fid}')
+    if row['status'] != '有效':
+        c.close()
+        raise SystemExit(f'✗ fact#{fid} 状态是「{row["status"]}」，不能累加证据')
+    if quote:                                      # 给了新证据就照样过 D8
+        src = (source or row['source_path']).replace('\\', '/')
+        path, text = read_rel(pool, lib, src)
+        _check_common(lib, 'fact', quote, path.relative_to(lib_path(pool, lib)).as_posix(), text, quote)
+    else:                                          # 没给新原文也要留一条记录，否则 evidence_count 与 quotes 对不上（G-14）
+        src = (source or row['source_path'])
+        quote = row['statement']
+    quotes = json.loads(row['quotes'] or '[]')
+    quotes.append({'quote': quote, 'source': src, 'at': _now(),
+                   'note': '' if quote == row['statement'] and source else '重复验证（未补新原文）'})
+    c.execute('UPDATE fact SET evidence_count=evidence_count+1, quotes=?, updated_at=? WHERE id=?',
+              (json.dumps(quotes, ensure_ascii=False), _now(), fid))
+    c.commit()
+    c.close()
+    return {'id': fid, 'evidence_count': row['evidence_count'] + 1}
+
+
+def gap(pool, lib: str, q: str, why: str = '', hint: str = '', priority: str = 'B',
+        actor: str = 'AI') -> dict:
+    """问了但库里确实没有：登记成待补缺口（不是答案，是欠账）。同名未完成时只累加不做新行。"""
+    q = (q or '').strip()
+    if not q:
+        raise SystemExit('✗ 需要 --q "当时问的问题"')
+    statement = f'缺口：{q}' + (f'（缺：{why}）' if why else '')
+    c = connect(pool, lib)
+    dup = c.execute("SELECT id,created_at FROM todo WHERE lib=? AND statement=? AND status='待办'",
+                    (lib, statement)).fetchone()
+    now, day = _now(), _today()
+    if dup:
+        c.close()
+        return {'id': dup['id'], 'action': 'existing', 'code': ''}
+    code = f'GAP-{day.replace("-", "")}-{c.execute("SELECT COUNT(*) FROM todo WHERE lib=?", (lib,)).fetchone()[0] + 1:02d}'
+    cur = c.execute(
+        'INSERT INTO todo(lib,code,statement,priority,status,owner,due,source_path,anchor,'
+        'match_mode,created_at,updated_at,actor) VALUES(?,?,?,?,"待办","","",?,?,?,?,?,?)',
+        (lib, code, statement, priority, (hint or '（待补：建议补哪份文档）'), '', 'exact', now, now, actor))
+    c.commit()
+    rid = cur.lastrowid
+    c.close()
+    return {'id': rid, 'action': 'insert', 'code': code}
+
+
 # ---------------------------------------------------------------- check
 def _md_files(p: Path) -> list[Path]:
     return [f for f in p.rglob('*.md') if not any(x in SKIP_DIRS for x in f.relative_to(p).parts)]

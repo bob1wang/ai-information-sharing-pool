@@ -637,6 +637,45 @@ def cmd_db(args):
         print('把上面"体量"那一行原样贴给用户——这是你跑过自检的证据。')
         return 0
 
+    if sub == 'batch':
+        if not args.file:
+            print('✗ 需要 --file 清单文件（TSV/CSV）')
+            return 2
+        r = dbmod.batch(args.pool, lib, args.file, table=args.table,
+                        dry_run=args.dry_run, max_rows=args.max, actor=args.actor or 'AI')
+        head = '试运行（不写库）' if r['dry_run'] else '写入'
+        print(f'\n批量{r["table"]} · {head} ｜ 共 {r["total"]} 条 ｜ 通过 {len(r["ok"])} ｜ 失败 {len(r["fail"])}')
+        for x in r['ok']:
+            if r['dry_run']:
+                print(f'  ✓ 第{x["line"]}行  D8 通过  {x["source"]}')
+            else:
+                print(f'  ✓ 第{x["line"]}行  {r["table"]}#{x["id"]}  {x["action"]}')
+            for w in (x.get('warn') or []):
+                print(f'     ! {w}')
+        for x in r['fail']:
+            print(f'  ✗ 第{x["line"]}行  {x["msg"]}')
+        if r['fail']:
+            print('  修好再交；不许"先写进库再说"。')
+            return 1
+        return 0
+
+    if sub == 'touch':
+        if args.id is None:
+            print('✗ 需要 --id（fact 编号）')
+            return 2
+        r = dbmod.touch(args.pool, lib, args.id, quote=args.quote, source=args.source)
+        print(f'✓ fact#{r["id"]} 证据累加，现 {r["evidence_count"]} 条（未新增行）')
+        return 0
+
+    if sub == 'gap':
+        r = dbmod.gap(args.pool, lib, args.q, why=args.note, hint=args.source,
+                      priority=args.priority or 'B', actor=args.actor or 'AI')
+        if r['action'] == 'existing':
+            print(f'= 已有同名缺口 todo#{r["id"]}，未重复登记')
+        else:
+            print(f'✓ 已登记缺口 {r["code"]}（todo#{r["id"]}）——这是欠账，不是答案')
+        return 0
+
     if sub == 'ask':
         if not args.q:
             print('✗ 需要 --q "问题"')
@@ -872,7 +911,11 @@ def main():
     p.add_argument('--full', action='store_true', help='query 时不截断结论原文')
     p.add_argument('--id', type=int, default=None, help='peek 的 fact 编号')
     p.add_argument('--max-chars', type=int, default=6000, help='peek 最多返回多少字符')
-    p.add_argument('--q', default='', help='ask 的问题原话')
+    p.add_argument('--q', default='', help='ask 的问题原话 / gap 的缺口原问题')
+    p.add_argument('--why', dest='note', default='', help='gap 缺的是什么')
+    p.add_argument('--file', default='', help='batch 的清单文件（TSV/CSV）')
+    p.add_argument('--max', type=int, default=12, help='batch 单次条数上限（默认 12）')
+    p.add_argument('--dry-run', dest='dry_run', action='store_true', help='batch 只校验不写库')
     p.add_argument('--spoken', default='', help='alias 的口语词')
     p.add_argument('--canon', default='', help='alias 的库内词')
     p.add_argument('--list', action='store_true', help='alias --list 列出现有别名')
