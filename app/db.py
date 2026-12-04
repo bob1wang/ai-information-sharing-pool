@@ -457,6 +457,8 @@ def add(pool, lib: str, table: str, **kw) -> dict:
         sha = ''
         if ap:
             fp = Path(ap)
+            if not fp.is_absolute():
+                fp = lib_path(pool, lib) / ap
             if fp.is_file():
                 sha = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
             else:
@@ -465,7 +467,7 @@ def add(pool, lib: str, table: str, **kw) -> dict:
             'INSERT INTO artifact(lib,name,path,sha256,bytes,note,source_path,created_at,actor) '
             'VALUES(?,?,?,?,?,?,?,?,?)',
             (lib, kw.get('name') or Path(ap).name or statement[:40], ap, sha,
-             Path(ap).stat().st_size if ap and Path(ap).is_file() else None,
+             fp.stat().st_size if ap and fp.is_file() else None,
              kw.get('note') or statement[:120], rel, now, actor))
         c.commit()
         rid = cur.lastrowid
