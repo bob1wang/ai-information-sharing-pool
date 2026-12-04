@@ -611,7 +611,7 @@ def cmd_db(args):
         if r['answers']:
             print('结论（每条都过了"指针回原文"核对）：')
             for a in r['answers']:
-                print(f'  · fact#{a["fact_id"]} ｜ {a["statement"][:120]}')
+                print(f'  · {a.get("table", "fact")}#{a["fact_id"]} ｜ {a["statement"][:120]}')
                 print(f'    证据：{a["source"]}#{a["anchor"] or "—"} ｜ {a["quote_line"][:90]}')
         elif r['fallback']:
             print('DB 无条目，原文兜底：')

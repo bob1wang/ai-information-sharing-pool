@@ -41,6 +41,24 @@ def main():
         d = T.setdefault(typ, {'A': 0, 'B': 0, 'C': 0, 'Cn': 0, 'n': 0})
         d[key] += val
 
+    def _q2(grep):
+        """B 列查库：fact 与 metric 一起查，数值不能只躺在 metric 里没人查。"""
+        out = []
+        for tb in ('fact', 'metric'):
+            for x in dbm.query(pool, lib, table=tb, grep=grep, limit=8):
+                x['_table'] = tb
+                if tb == 'metric':
+                    x['quotes'] = f'{x.get("name")} {x.get("value"):g} {x.get("unit")}'
+                    x['statement'] = (f'{x.get("statement")}｜{x["quotes"]}'
+                                      if x.get('statement') else x['quotes'])
+                out.append(x)
+        return out[:16]
+
+    def _pick(rows):
+        return next((x for x in rows
+                     if g in dbm.strip_md(dbm.norm((x.get('statement') or '') +
+                                                   (x.get('quotes') or '')))), None)
+
     for i, r in enumerate(rows, 1):
         typ = (r.get('type') or '').strip()
         q = (r.get('q') or '').strip()
@@ -68,27 +86,23 @@ def main():
             a_hit = True
 
             if typ == '负向':
-                b_rows = dbm.query(pool, lib, table='fact', grep=kw, limit=10)
+                b_rows = _q2(kw)
                 b_hit, b_in = (len(b_rows) == 0), 1
             else:
-                b_rows = dbm.query(pool, lib, table='fact', grep=kw, limit=10)
-                hit_row = next((x for x in b_rows
-                                if g in dbm.strip_md(dbm.norm((x.get('statement') or '') +
-                                                              (x.get('quotes') or '')))), None)
+                b_rows = _q2(kw)
+                hit_row = _pick(b_rows)
                 if hit_row is None and (r.get('kw2') or '').strip():
                     # 首轮没命中就按同义词再查一次——AI 实际就是这么做的
-                    b_rows = dbm.query(pool, lib, table='fact',
-                                       grep=kw + '|' + r['kw2'].strip(), limit=10)
-                    hit_row = next((x for x in b_rows
-                                    if g in dbm.strip_md(dbm.norm((x.get('statement') or '') +
-                                                                  (x.get('quotes') or '')))), None)
+                    b_rows = _q2(kw + '|' + r['kw2'].strip())
+                    hit_row = _pick(b_rows)
                     if hit_row is not None:
                         b_in = 0
                         ORFIX.append((i, q, r['kw2'].strip()))
                 b_hit = hit_row is not None
                 if b_hit:
                     try:
-                        pk = dbm.peek(pool, lib, fid=hit_row['id'], max_chars=6000)
+                        pk = dbm.peek(pool, lib, fid=hit_row['id'], max_chars=6000,
+                                      table=hit_row.get('_table') or 'fact')
                         b_in = pk['chars'] if pk['mode'] != 'whole_first' else a_in
                     except SystemExit:
                         b_in = a_in

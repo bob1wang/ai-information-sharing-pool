@@ -701,13 +701,17 @@ def section_span(text: str, anchor: str, max_chars: int = 6000) -> tuple[str, st
 
 
 def peek(pool, lib: str, fid: int | None = None, rel: str = '', anchor: str = '',
-         max_chars: int = 6000) -> dict:
-    """DB 给指针、MD 给原文：按 fact 编号或 文件+节号 取回原文那一段。"""
+         max_chars: int = 6000, table: str = '') -> dict:
+    """DB 给指针、MD 给原文：按 fact 编号或 文件+节号 取回原文那一段。
+
+    fact 与 metric 的 id 各自独立，光给编号会串行；调用方知道表名时传 table。
+    """
     src, anc = rel, anchor
     if fid is not None:
         c = connect(pool, lib)
         row = None
-        for t in ('fact', 'metric', 'todo', 'artifact'):
+        tables = (table,) if table else ('fact', 'metric', 'todo', 'artifact')
+        for t in tables:
             try:
                 row = c.execute(f'SELECT source_path, anchor FROM {t} WHERE id=? AND lib=?',
                                 (fid, lib)).fetchone()
@@ -784,6 +788,20 @@ def _extract_terms(pool, lib: str, q: str, extra: list[str]) -> list[str]:
         terms.append(frag)
         if len(terms) >= 8:
             break
+    if not terms and cands:
+        # 全被判成虚词时，只放"确实出现在数值表名里"的词（如「端口」）。
+        # 泛词一律不放，否则负向题会被硬凑出假答案，违背 P17 的"宁可空手"。
+        c = connect(pool, lib)
+        mblob = strip_md(norm(' '.join(
+            f'{r[0]} {r[1]}' for r in c.execute(
+                "SELECT name,topic FROM metric WHERE lib=?", (lib,)))))
+        c.close()
+        for n, frag, cnt in sorted(cands, key=lambda x: x[2]):
+            if frag in mblob and frag not in seen:
+                seen.add(frag)
+                terms.append(frag)
+            if len(terms) >= 3:
+                break
     return terms[:10]
 
 
@@ -796,14 +814,35 @@ def _search(pool, lib, terms: list[str], limit: int = 5) -> list[dict]:
                 "(statement LIKE ? OR topic LIKE ? OR quotes LIKE ?) LIMIT 40",
                 (lib, f'%{t}%', f'%{t}%', f'%{t}%')).fetchall():
             d = dict(r)
-            d['_score'] = bag.get(d['id'], {'_score': 0, '_hit': 0})['_score']
-            d['_hit'] = bag.get(d['id'], {'_score': 0, '_hit': 0})['_hit'] + 1
+            d['_table'] = 'fact'
+            d['_score'] = bag.get(('fact', d['id']), {'_score': 0, '_hit': 0})['_score']
+            d['_hit'] = bag.get(('fact', d['id']), {'_score': 0, '_hit': 0})['_hit'] + 1
             d['_score'] += (3 if t in (d.get('topic') or '') else 0) + \
                            (2 if t in (d.get('statement') or '') else 0) + \
                            (1 if t in (d.get('quotes') or '') else 0)
-            bag[d['id']] = d
+            bag[('fact', d['id'])] = d
+        # 数值表：写进 metric 的数字必须能被问出来，否则等于没迁（P27）
+        for r in c.execute(
+                "SELECT * FROM metric WHERE lib=? AND "
+                "(name LIKE ? OR topic LIKE ? OR statement LIKE ? OR unit LIKE ?)",
+                (lib, f'%{t}%', f'%{t}%', f'%{t}%', f'%{t}%')).fetchall():
+            m = dict(r)
+            m['_table'] = 'metric'
+            # 原句 + 「名称 值 单位」并存：原句供原样核对，名称值供人/模型直接读
+            m['quotes'] = f'{m["name"]} {m["value"]:g} {m["unit"]}'.strip()
+            m['statement'] = f'{m["statement"]}｜{m["quotes"]}' if m.get('statement') else m['quotes']
+            m['status'] = '有效'
+            key = ('metric', m['id'])
+            prev = bag.get(key, {'_score': 0, '_hit': 0})
+            m['_score'] = prev['_score'] + (3 if t in (m.get('topic') or '') else 0) + \
+                          (3 if t in (m.get('name') or '') else 0) + \
+                          (1 if t in (m.get('method') or '') else 0)
+            m['_hit'] = prev['_hit'] + 1
+            bag[key] = m
     c.close()
-    rows = sorted(bag.values(), key=lambda r: (-r['_hit'], -r['_score'], -r['id']))
+    rows = sorted(bag.values(),
+                  key=lambda r: (-r['_hit'], -r['_score'],
+                                 0 if r.get('_table') == 'metric' else 1, -r['id']))
     return rows[:limit]
 
 
@@ -846,13 +885,28 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
     def verify(rows, layer):
         out = []
         for r in rows:
-            item = {'fact_id': r['id'], 'statement': r['statement'], 'topic': r.get('topic') or '',
+            item = {'fact_id': r['id'], 'table': r.get('_table') or 'fact',
+                    'statement': r['statement'], 'topic': r.get('topic') or '',
                     'source': r.get('source_path') or '', 'anchor': r.get('anchor') or '',
                     'status': r.get('status') or '', 'verified': False, 'mode': '', 'quote_line': ''}
             try:
-                pk = peek(pool, lib, fid=r['id'], max_chars=6000)
+                pk = peek(pool, lib, fid=r['id'], max_chars=6000,
+                          table=r.get('_table') or 'fact')
                 head = strip_md(norm(r['statement']))[:12]
-                if head and head in strip_md(norm(pk['text'])):
+                if item['table'] == 'metric':
+                    # 数值条目核对法：数字必须在原文那一段里，名称的 2 字片段也要在
+                    v = r.get('value')
+                    vt = (f'{v:g}' if isinstance(v, (int, float)) else str(v or ''))
+                    txt = strip_md(norm(pk['text']))
+                    nm = strip_md(norm(r.get('name') or ''))
+                    if vt and vt in txt and any(nm[i:i + 2] in txt for i in range(max(len(nm) - 1, 1))):
+                        item['verified'] = True
+                        item['mode'] = pk['mode']
+                        for ln in pk['text'].splitlines():
+                            if vt in strip_md(norm(ln)):
+                                item['quote_line'] = ln.strip()[:160]
+                                break
+                elif head and head in strip_md(norm(pk['text'])):
                     item['verified'] = True
                     item['mode'] = pk['mode']
                     for ln in pk['text'].splitlines():
@@ -868,23 +922,10 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
             res['answers'] = out[:limit]
         return bool(out)
 
-    # 1) 历史同问：复用上次结论，但必须重新核对原文
+    # 1) 历史同问：只作提示，不再直接把上次的条目当答案。
+    #    老做法会把"上一次恰好答错/答偏"的结论固化成永久答案，等于把错误锁死（P28）。
     if hist:
-        ids = []
-        for h in hist[:3]:
-            try:
-                ids += [int(x) for x in json.loads(h['fact_ids'] or '[]')]
-            except Exception:
-                pass
-        if ids:
-            c = connect(pool, lib)
-            qs = ','.join('?' * len(ids))
-            rows = [dict(r) for r in c.execute(
-                f"SELECT * FROM fact WHERE lib=? AND id IN ({qs}) AND status!='已推翻'",
-                (lib, *ids)).fetchall()]
-            c.close()
-            if verify(rows, 'L1-历史同问'):
-                res['note'] = '命中历史问答记录，已按原文复核'
+        res['note'] = f'库里有 {len(hist)} 条相近的历史提问，仅作参考，答案仍重新检索'
 
     # 2) 精确 + 别名
     if not res['answers']:
