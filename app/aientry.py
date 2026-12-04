@@ -184,6 +184,7 @@ def _dedupe_notes(notes: list[str]) -> list[str]:
 
 def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order: list[str] | None = None) -> str:
     today = time.strftime('%Y-%m-%d')
+    tool = Path(__file__).resolve().parent.parent / 'pool.py'   # 本机工具绝对路径，命令可直接复制运行
     order = order or _order(lib)
     order_s = '\n'.join(f'  {i + 1}. {x}' for i, x in enumerate(order))
     notes = _dedupe_notes(notes)
@@ -191,6 +192,7 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
     return f'''你是「{lib.name}」项目的 AI。该项目的历史资料已经结构化归档，你的工作是接手并继续推进，同时**维护这个资料库本身**。
 
 【资料位置——只有这一个库】
+所属池：{root}
 路径：{lib}
 {desc or _desc(lib)}
 
@@ -214,9 +216,26 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
 【双载体规矩（2026-12-04 起，强制）】
 - 本库正文写 MD；能从 MD 逐字摘出的原子条目，投影到本库 `_db\\{lib.name}.db`。DB 是切片，不是第二正文。
 - 什么该写、写哪里、什么时候不写，一律查 `_AI助手信息\\规范\\信息回写标准_v1.1.md`，不凭感觉。
+
+【查库三步走（不要一上来就读文件）】
+工具路径：`{tool}`（下面的命令可直接复制运行；换了机器就换成 pool.py 的实际位置）
+
+1. 先问库：`python "{tool}" db ask "{root}" --lib "{lib.name}" --q "<你的问题原话>"`
+2. 命中后**按答案里的 `证据：<文件>#<节号>` 打开原文那一段核对**，不要只信 DB 里那一句结论；
+   也可以 `python "{tool}" db peek "{root}" --lib "{lib.name}" --id <编号> --max-chars 3000` 直接调出那一段。
+3. `db ask` 没命中，再换词查：`python "{tool}" db query "{root}" --lib "{lib.name}" --grep "词1|词2"`（可加 `--topic` 归类）。
+
+【查不到的三种结论，必须分开说】
+- `L1-精确` / `L2-别名扩展` / `L3-全文兜底`：命中，按上面第 2 步回原文核对后再答。
+- `L0-无记录`：库里有数据但没查到这个 → 可以说"**库里没有记录**"，并列出你查过的词。
+- `L0-空库`：这个库还没迁数据（fact=0 / metric=0） → 只能说"**库未迁移**"，
+  **绝对不许说成"这个项目没做 / 没有这回事"**——这是本体系最容易犯、代价最大的一种误判。
+- **允许同一个问题换 2–3 种说法再查一遍**（口语 → 术语 → 章节名）。只查一次就断言"没有"，是误判的主要来源。
+
+【写库与验收】
 - 写库只能 `python pool.py db add ...`（直接连 sqlite3 写库违规）；`statement` 抄错一个标点就写不进去，这是故意的。
-- 查信息先查库：`python pool.py db query "<池>" --lib "{lib.name}" --topic 关键词`，命中后按 `source_path` 读原文。
-- 交付前必跑 `python pool.py db check "<池>" --lib "{lib.name}"`；**不合格不许报"完成"**，需补正 24h 内补齐。
+- 每条结论必须带出处（`文件#节号`）：数据库只给指针，原文才是证据。
+- 交付前必跑 `python pool.py db check "{root}" --lib "{lib.name}"`；**不合格不许报"完成"**，需补正 24h 内补齐。
 - 标准不适用时只能申请豁免（`【豁免申请】EX-日期-序号` + 用户书面确认），不得自行跳过。
 
 【本库特别注意】
@@ -261,6 +280,9 @@ def build_doc(root: Path, lib: Path, notes: list[str], desc: str = '', order: li
 | 阅读顺序写成具体文件 | AI 的第一跳决定它后续所有行为；不指定就会从 01 线性读，漏掉决策与待办 |
 | 铁律 3 = 回写 | 这是整个共享池存在的意义：AI 换了一代又一代，经验要留下来 |
 | 本库特别注意 | 每个库有自己的坑，通用模板覆盖不到；这一段可以手工改，刷新时保留 |
+| 查库三步走（ask→回原文→query 兜底） | 只给目录，AI 只能全文 grep（实测同 80 题：只读 MD 要读 379 万字符，查库 12.7 万，3.4%）；但 DB 只给指针，所以强制回原文核对 |
+| `L0-空库` 与 `L0-无记录` 分开写 | 空库报"没有"会被接手者读成"这项目没做"——本体系最贵的一种误判 |
+| 允许同义二次检索 | 同一套库：只查一次约 87%，换说法再查 98.7%；差的只是提示词允不允许 |
 
 【自拟】<u>阅读顺序由工具按「README → 00-5 → 架构 → 决策 → 踩坑 → 成果 → 00-4」的固定策略挑选真实文件；库路径与目录清单为生成时刻的扫描结果。</u>
 '''

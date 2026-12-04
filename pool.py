@@ -75,6 +75,20 @@ def cmd_check(args):
 
 
 def cmd_serve(args):
+    # 启动前先刷新每库的 AI 入口提示词：路径、文件清单、规矩都随工具版本走，
+    # 免得"工具更新了、发给别的 AI 的还是旧提示词"（2026-12-04）。
+    if not getattr(args, 'no_refresh_entry', False):
+        try:
+            if aientry.list_libs(Path(args.pool)):
+                res = aientry.run(args.pool)
+                n = sum(1 for r in res if r.get('action') in ('created', 'updated'))
+                skip = sum(1 for r in res if r.get('action', '').startswith('skipped'))
+                msg = f'· 已刷新 AI 入口提示词：{n} 个库'
+                if skip:
+                    msg += f'（{skip} 个手写 00-7 未覆盖）'
+                print(msg)
+        except Exception as e:
+            print(f'! AI 入口刷新失败（不影响服务启动）：{e}')
     from app.server import serve
     serve(args.pool, args.port, open_browser=not args.no_browser)
     return 0
@@ -737,6 +751,8 @@ def main():
     p.add_argument('pool')
     p.add_argument('--port', type=int, default=8765)
     p.add_argument('--no-browser', action='store_true', help='启动后不自动打开浏览器')
+    p.add_argument('--no-refresh-entry', action='store_true',
+                   help='不刷新各库 00-7 提示词（默认每次启动都会刷新，保证发出去的是当前版本）')
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser('check', help='规范体检')
