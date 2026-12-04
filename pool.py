@@ -516,18 +516,20 @@ def cmd_links(args):
     return 0 if not hard else 1
 
 
-def _dump_rows(rows: list[dict], limit: int = 0) -> None:
+def _dump_rows(rows: list[dict], limit: int = 0, full: bool = False) -> None:
     if not rows:
         print('  （无记录）')
         return
+    cap = 10 ** 6 if full else 120
     for r in rows[:limit or len(rows)]:
         keys = [k for k in ('id', 'code', 'topic', 'statement', 'summary', 'name', 'value', 'unit',
-                            'claim_type', 'trust_tier', 'status', 'source_path', 'anchor', 'created_at') if k in r]
+                            'claim_type', 'trust_tier', 'status', 'source_path', 'anchor',
+                            'superseded_by', 'created_at') if k in r]
         bits = []
         for k in keys:
             v = r[k]
             if k in ('statement', 'summary') and v:
-                v = (v[:38] + '…') if len(str(v)) > 38 else v
+                v = (v[:cap] + '…') if len(str(v)) > cap else v
             if v not in (None, '', '[]'):
                 bits.append(f'{v}' if k in ('id', 'statement', 'summary') else f'{k}={v}')
         print('  · ' + ' ｜ '.join(str(b) for b in bits))
@@ -581,7 +583,15 @@ def cmd_db(args):
             print(json.dumps(rows, ensure_ascii=False, indent=1))
         else:
             print(f'\n查询  {lib} · {args.table}  命中 {len(rows)} 条')
-            _dump_rows(rows)
+            _dump_rows(rows, full=args.full)
+        return 0
+
+    if sub == 'peek':
+        r = dbmod.peek(args.pool, lib, fid=args.id, rel=args.source,
+                       anchor=args.anchor, max_chars=args.max_chars)
+        print(f'\n定位  {lib} · {r["file"]}  #{r["anchor"] or "—"}  [{r["mode"]}]  {r["chars"]} 字符')
+        print('-' * 64)
+        print(r['text'])
         return 0
 
     if sub == 'check':
@@ -770,6 +780,9 @@ def main():
     p.add_argument('--limit', type=int, default=30)
     p.add_argument('--day', default='', help='check 的基准日 YYYY-MM-DD')
     p.add_argument('--json', action='store_true')
+    p.add_argument('--full', action='store_true', help='query 时不截断结论原文')
+    p.add_argument('--id', type=int, default=None, help='peek 的 fact 编号')
+    p.add_argument('--max-chars', type=int, default=6000, help='peek 最多返回多少字符')
     p.add_argument('--bump', action='store_true', help='证据累加：同结论第二次验证时用')
     p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_db)

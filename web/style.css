@@ -348,7 +348,7 @@ input, select, textarea { font: inherit; color: inherit; }
 .tree-doc.on { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
 .tree-doc .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.reader { min-height: 320px; }
+.reader { min-height: 320px; scroll-margin-top: 76px; }
 .doc-head { display: flex; align-items: flex-start; gap: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 .doc-head .p { font-size: 12px; color: var(--faint); }
 .doc-head h1 { margin: 4px 0 0; font-size: 22px; letter-spacing: -.02em; }
@@ -553,3 +553,10 @@ input, select, textarea { font: inherit; color: inherit; }
   .search { width: 180px; }
   .exportbar { left: 16px; right: 16px; }
 }
+/* ---------- AI 入口弹层 ---------- */
+.ai-entry{display:grid;gap:12px}
+.ai-entry-hint{font-size:13px;line-height:1.7;color:var(--ink-2)}
+.ai-entry-hint strong{color:var(--ink);font-weight:650}
+.ai-entry-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.ai-entry-meta a{text-decoration:none}
+.ai-entry-code{margin:0;padding:16px 18px;max-height:52vh;overflow:auto;border-radius:14px;background:var(--bg-2);border:1px solid var(--line);font:12.5px/1.75 var(--mono,Consolas,"JetBrains Mono",monospace);white-space:pre-wrap;word-break:break-word;color:var(--ink)}

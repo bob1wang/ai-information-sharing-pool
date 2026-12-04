@@ -180,8 +180,12 @@ CREATE INDEX IF NOT EXISTS ix_edge_dst ON edge(dst_type, dst_id);
 '''
 
 CRED_PAT = re.compile(
-    r'(password|passwd|pwd\s*[:=]|secret|api[_-]?key|access[_-]?key|AKIA[0-9A-Z]{16}|'
-    r'sk-[A-Za-z0-9]{16,}|BEGIN [A-Z ]*PRIVATE KEY|连接串|Bearer\s+[A-Za-z0-9._-]{20,})',
+    r'(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token)\s*[:=]\s*\S{6,}'
+    r'|AKIA[0-9A-Z]{16}'
+    r'|sk-[A-Za-z0-9]{16,}'
+    r'|BEGIN [A-Z ]*PRIVATE KEY'
+    r'|(mysql|postgres|postgresql|mssql|sqlserver|redis|mongodb)://[^\s:]+:[^\s@]+@'
+    r'|Bearer\s+[A-Za-z0-9._-]{20,}',
     re.I)
 
 
@@ -252,6 +256,11 @@ def read_rel(pool, lib: str, rel: str) -> tuple[Path, str]:
         if c.is_file():
             return c, c.read_text(encoding='utf-8', errors='replace')
     raise SystemExit(f'✗ 出处文件不存在：{rel}\n  应写成相对本库的路径，如 04_关键决策/04-1_关键决策.md')
+
+
+_STOP = {'的', '了', '吗', '呢', '是', '有', '在', '和', '与', '怎么', '什么', '哪些', '多少',
+         '如何', '为什么', '那个', '这个', '一个', '可以', '能', '要', '还', '都', '用', '做',
+         '过', '里', '上', '下', '为', '以', '对', '把', '被', '就', '也', '很', '太'}
 
 
 def _now() -> str:
@@ -555,14 +564,118 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
         where.append('status=?')
         args.append(status)
     if grep:
-        where.append('(statement LIKE ? OR ' + ('summary' if table == 'event' else 'statement') + ' LIKE ?)')
-        args += [f'%{grep}%', f'%{grep}%']
+        cols = {
+            'fact': ('statement', 'topic', 'quotes'),
+            'metric': ('name', 'statement', 'topic'),
+            'todo': ('statement', 'code'),
+            'event': ('summary', 'detail'),
+            'artifact': ('name', 'note', 'path'),
+            'contradiction': ('topic', 'note'),
+        }.get(table, ('statement',))
+        terms = [t for t in re.split(r'[\s,，、]+', grep.strip())
+                 if len(t) >= 2 and t not in _STOP]
+        if terms:
+            groups = []
+            for t in terms:
+                groups.append('(' + ' OR '.join(f'{col} LIKE ?' for col in cols) + ')')
+                args += [f'%{t}%'] * len(cols)
+            where.append('(' + ' AND '.join(groups) + ')')
     order = 'created_at DESC' if table != 'event' else 'created_at DESC'
     q = f'SELECT * FROM {table} WHERE ' + ' AND '.join(where) + f' ORDER BY {order} LIMIT ?'
-    args.append(limit)
+    args.append(200 if grep else limit)
     rows = [dict(r) for r in c.execute(q, args).fetchall()]
     c.close()
+    if grep:
+        terms = [t for t in re.split(r'[\s,，、]+', grep.strip())
+                 if len(t) >= 2 and t not in _STOP]
+
+        def _score(r: dict) -> int:
+            s = 0
+            for t in terms:
+                if t in (r.get('topic') or '') or t in (r.get('name') or ''):
+                    s += 3
+                if t in (r.get('statement') or '') or t in (r.get('summary') or ''):
+                    s += 2
+                if t in (r.get('quotes') or '') or t in (r.get('note') or ''):
+                    s += 1
+            return s
+
+        rows.sort(key=lambda r: (-_score(r), -(r.get('id') or 0)))
+        rows = rows[:limit]
     return rows
+
+
+# ---------------------------------------------------------------- 定点读原文
+_HEAD = re.compile(r'^(#{1,6})\s*(.*)$')
+
+
+def section_span(text: str, anchor: str, max_chars: int = 6000) -> tuple[str, str]:
+    """按节号精确取一节。返回 (正文, 命中方式)。
+
+    命中方式：section=标题精确命中 / table_row=表格行 / fuzzy=退化行窗口 / none=没找到。
+    精确指 `## 4. xxx`、`### T1 · xxx` 这类「节号后紧跟分隔符或结尾」，不允许 4 命中 04-01。
+    """
+    anchor = (anchor or '').strip()
+    if not anchor:
+        return '', 'none'
+    lines = text.splitlines()
+    head = re.compile(r'^#{1,6}\s*' + re.escape(anchor) + r'(?=$|[\s\.．·、,，:：)）\]】\-—])')
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if not head.match(s):
+            continue
+        lvl = len(s) - len(s.lstrip('#'))
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            nxt = lines[j]
+            if nxt.startswith('#'):
+                h = len(nxt) - len(nxt.lstrip('#'))
+                if h <= lvl:
+                    end = j
+                    break
+        body = '\n'.join(lines[i:end]).strip()
+        return body[:max_chars], 'section'
+    row = re.compile(r'^\|\s*' + re.escape(anchor) + r'\s*\|')
+    for raw in lines:
+        if row.match(raw.strip()):
+            return raw.strip(), 'table_row'
+    for i, raw in enumerate(lines):
+        if anchor in raw:
+            a, b = max(0, i - 5), min(len(lines), i + 6)
+            return '\n'.join(lines[a:b]).strip()[:max_chars], 'fuzzy'
+    return '', 'none'
+
+
+def peek(pool, lib: str, fid: int | None = None, rel: str = '', anchor: str = '',
+         max_chars: int = 6000) -> dict:
+    """DB 给指针、MD 给原文：按 fact 编号或 文件+节号 取回原文那一段。"""
+    src, anc = rel, anchor
+    if fid is not None:
+        c = connect(pool, lib)
+        row = None
+        for t in ('fact', 'metric', 'todo', 'artifact'):
+            try:
+                row = c.execute(f'SELECT source_path, anchor FROM {t} WHERE id=? AND lib=?',
+                                (fid, lib)).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row and row['source_path']:
+                src = row['source_path']
+                anc = anc or (row['anchor'] or '')
+                break
+        c.close()
+        if not src:
+            raise SystemExit(f'✗ {lib} 里找不到 #{fid} 的出处')
+    if not src:
+        raise SystemExit('✗ 需要 --id 或 --from')
+    path, text = read_rel(pool, lib, src)
+    body, mode = section_span(text, anc, max_chars=max_chars)
+    if mode == 'none':
+        body = text[:max_chars]
+        mode = 'whole_first'
+    return {'lib': lib, 'source': src, 'anchor': anc, 'mode': mode,
+            'chars': len(body), 'text': body,
+            'file': path.relative_to(lib_path(pool, lib)).as_posix()}
 
 
 # ---------------------------------------------------------------- 文档索引
