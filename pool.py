@@ -594,6 +594,47 @@ def cmd_db(args):
         print(r['text'])
         return 0
 
+    if sub == 'ask':
+        if not args.q:
+            print('✗ 需要 --q "问题"')
+            return 2
+        r = dbmod.ask(args.pool, lib, args.q, limit=args.limit, actor=args.actor)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=1))
+            return 0
+        print(f'\n提问  {lib}  ｜ {r["q"]}')
+        head = f'命中层：{r["layer"]}'
+        if r['alias_used']:
+            head += '  ｜ 别名 ' + '，'.join(r['alias_used'])
+        print(head)
+        print('检索词：' + ' '.join(r['terms']))
+        if r['answers']:
+            print('结论（每条都过了"指针回原文"核对）：')
+            for a in r['answers']:
+                print(f'  · fact#{a["fact_id"]} ｜ {a["statement"][:120]}')
+                print(f'    证据：{a["source"]}#{a["anchor"] or "—"} ｜ {a["quote_line"][:90]}')
+        elif r['fallback']:
+            print('DB 无条目，原文兜底：')
+            print('  ' + r['fallback'].replace('\n', '\n  '))
+        else:
+            print('库里没有这条记录（L0）—— 不许编。')
+        if r['nearest']:
+            print('最接近：' + '；'.join(f'{x["doc"]}({x["hits"]}词)' for x in r['nearest']))
+        if r['note']:
+            print(f'备注：{r["note"]}')
+        return 0
+
+    if sub == 'alias':
+        if args.list:
+            rows = dbmod.query(args.pool, lib, table='alias', limit=500)
+            print(f'\n别名表  {lib}  共 {len(rows)} 条')
+            for r in rows:
+                print(f'  · {r["spoken"]} → {r["canon"]}' + (f'  （{r["note"]}）' if r.get('note') else ''))
+            return 0
+        r = dbmod.add_alias(args.pool, lib, args.spoken, args.canon, args.note)
+        print(f'{"✓ 已登记" if r["inserted"] else "· 已存在"}  {lib}：{r["spoken"]} → {r["canon"]}')
+        return 0
+
     if sub == 'check':
         print(f'\n每库数据库核查  池：{root}')
         bad = 0
@@ -783,6 +824,11 @@ def main():
     p.add_argument('--full', action='store_true', help='query 时不截断结论原文')
     p.add_argument('--id', type=int, default=None, help='peek 的 fact 编号')
     p.add_argument('--max-chars', type=int, default=6000, help='peek 最多返回多少字符')
+    p.add_argument('--q', default='', help='ask 的问题原话')
+    p.add_argument('--spoken', default='', help='alias 的口语词')
+    p.add_argument('--canon', default='', help='alias 的库内词')
+    p.add_argument('--list', action='store_true', help='alias --list 列出现有别名')
+    p.add_argument('--actor', default='', help='ask 记录提问人')
     p.add_argument('--bump', action='store_true', help='证据累加：同结论第二次验证时用')
     p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_db)

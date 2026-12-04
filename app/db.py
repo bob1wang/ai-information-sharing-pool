@@ -21,7 +21,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = '1'
+SCHEMA_VERSION = '1.2'
 CLAIM_TYPES = ('事实', '判断', '预测', '直觉')
 TRUST_TIERS = ('T1', 'T2', 'T3')
 CONTRADICTION_KINDS = ('真矛盾', '时间性取代', '时间性回退', '否定伪影', '待判')
@@ -170,6 +170,31 @@ CREATE TABLE IF NOT EXISTS edge (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_live ON fact(topic, statement) WHERE status = '有效';
+-- 口语 → 库内词：解决"问法不一样就查不到"
+CREATE TABLE IF NOT EXISTS alias (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib        TEXT NOT NULL,
+  spoken     TEXT NOT NULL,
+  canon      TEXT NOT NULL,
+  note       TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE(lib, spoken, canon)
+);
+
+-- 问题 → 结论：同一问题第二次问，直接复用上次结论，再核对原文
+CREATE TABLE IF NOT EXISTS qa_log (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  lib      TEXT NOT NULL,
+  q        TEXT NOT NULL,
+  fact_ids TEXT DEFAULT '[]',
+  digest   TEXT DEFAULT '',
+  layer    TEXT DEFAULT '',
+  asked_at TEXT NOT NULL,
+  actor    TEXT DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS ix_alias_spoken ON alias(lib, spoken);
+CREATE INDEX IF NOT EXISTS ix_qa_q ON qa_log(lib, q);
 CREATE INDEX IF NOT EXISTS ix_fact_topic ON fact(topic, status);
 CREATE INDEX IF NOT EXISTS ix_fact_src ON fact(source_path);
 CREATE INDEX IF NOT EXISTS ix_metric_topic ON metric(topic);
@@ -286,7 +311,12 @@ def init_lib(pool, lib: str, force: bool = False) -> dict:
     dbp = p / '_db' / f'{lib}.db'
     existed = dbp.exists()
     if existed and not force:
-        return {'lib': lib, 'db': str(dbp), 'action': 'skip（已存在，加 --force 才重建）'}
+        c = connect(pool, lib)
+        c.executescript(DDL)
+        _meta_set(c, 'schema_version', SCHEMA_VERSION)
+        c.commit()
+        c.close()
+        return {'lib': lib, 'db': str(dbp), 'action': 'migrate（已存在，只补新表）'}
     if existed and force:
         bak = dbp.with_suffix(f'.db.bak-{time.strftime("%Y%m%d-%H%M%S")}')
         dbp.replace(bak)
@@ -555,7 +585,8 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
         rows = [dict(r) for r in c.execute(sql).fetchall()][:limit]
         c.close()
         return rows
-    table = table if table in ('fact', 'metric', 'todo', 'event', 'artifact', 'contradiction') else 'fact'
+    table = table if table in ('fact', 'metric', 'todo', 'event', 'artifact', 'contradiction',
+                               'alias', 'qa_log', 'entity', 'edge') else 'fact'
     where, args = ['lib=?'], [lib]
     if topic and table in ('fact', 'metric', 'contradiction'):
         where.append('topic LIKE ?')
@@ -676,6 +707,214 @@ def peek(pool, lib: str, fid: int | None = None, rel: str = '', anchor: str = ''
     return {'lib': lib, 'source': src, 'anchor': anc, 'mode': mode,
             'chars': len(body), 'text': body,
             'file': path.relative_to(lib_path(pool, lib)).as_posix()}
+
+
+# ---------------------------------------------------------------- 问答：三层回退 + 三源核对
+STOPW = _STOP | {'这个', '那个', '东西', '怎么', '咋', '搞', '弄', '当初', '以前', '时候',
+                 '现在', '还有', '是否', '吗', '呢', '吧', '啊', '请问', '帮我', '查', '问',
+                 '什么', '怎么弄', '解决方案', '回事', '到底', '一下', '不是', '能看', '哪个', '多少', '一次', '几篇', '咋做', '咋跑', '是啥', '对不对', '有没有', '做过', '东西', '哪些', '多长', '这玩意', '玩意'}
+
+
+def _bigrams(s: str) -> set:
+    s = ''.join(ch for ch in s if ch.strip())
+    return {s[i:i + 2] for i in range(len(s) - 1)} or ({s} if s else set())
+
+
+def _sim(a: str, b: str) -> float:
+    A, B = _bigrams(a), _bigrams(b)
+    return len(A & B) / max(len(A | B), 1)
+
+
+def _extract_terms(pool, lib: str, q: str, extra: list[str]) -> list[str]:
+    """不引分词库：拿问句的所有 2–6 字片段去库里数出现次数。
+
+    长的优先、罕见的优先；2 字片段若在库里出现 ≥5 次视为虚词弃用。
+    宁可空手也不拿"没有""做过"凑数（P17）。
+    """
+    c = connect(pool, lib)
+    blob = ' '.join(((r[0] or '') + ' ' + (r[1] or '')) for r in
+                    c.execute("SELECT statement,quotes FROM fact WHERE lib=?", (lib,)))
+    c.close()
+    b = strip_md(norm(blob))
+    qs = re.sub(r'[\s,，。？?！!、；;：:（）()\[\]「」“”"\'’]', '', q or '')
+    cands = []
+    for n in range(min(6, len(qs)), 1, -1):
+        for i in range(len(qs) - n + 1):
+            frag = qs[i:i + n]
+            if frag in STOPW or len(frag) < 2:
+                continue
+            cnt = b.count(frag)
+            if cnt:
+                cands.append((n, frag, cnt))
+    cands.sort(key=lambda x: (-x[0], x[2]))
+    terms, seen = [], set()
+    for w in extra:
+        if w and w not in seen:
+            seen.add(w)
+            terms.append(w)
+    for n, frag, cnt in cands:
+        if frag in seen:
+            continue
+        if n == 2 and cnt >= 5:
+            continue
+        seen.add(frag)
+        terms.append(frag)
+        if len(terms) >= 8:
+            break
+    return terms[:10]
+
+
+def _search(pool, lib, terms: list[str], limit: int = 5) -> list[dict]:
+    c = connect(pool, lib)
+    bag: dict = {}
+    for t in terms:
+        for r in c.execute(
+                "SELECT * FROM fact WHERE lib=? AND status!='已推翻' AND "
+                "(statement LIKE ? OR topic LIKE ? OR quotes LIKE ?) LIMIT 40",
+                (lib, f'%{t}%', f'%{t}%', f'%{t}%')).fetchall():
+            d = dict(r)
+            d['_score'] = bag.get(d['id'], {'_score': 0, '_hit': 0})['_score']
+            d['_hit'] = bag.get(d['id'], {'_score': 0, '_hit': 0})['_hit'] + 1
+            d['_score'] += (3 if t in (d.get('topic') or '') else 0) + \
+                           (2 if t in (d.get('statement') or '') else 0) + \
+                           (1 if t in (d.get('quotes') or '') else 0)
+            bag[d['id']] = d
+    c.close()
+    rows = sorted(bag.values(), key=lambda r: (-r['_hit'], -r['_score'], -r['id']))
+    return rows[:limit]
+
+
+def add_alias(pool, lib: str, spoken: str, canon: str, note: str = '') -> dict:
+    """登记一条口语→库内词。冒烟：80 题里 3 条泛词漏，全靠它救。"""
+    spoken, canon = (spoken or '').strip(), (canon or '').strip()
+    if not spoken or not canon:
+        raise SystemExit('✗ --spoken 和 --canon 都要给')
+    c = connect(pool, lib)
+    cur = c.execute('INSERT OR IGNORE INTO alias(lib,spoken,canon,note,created_at) VALUES(?,?,?,?,?)',
+                    (lib, spoken, canon, note, _now()))
+    c.commit()
+    n = cur.rowcount
+    c.close()
+    return {'lib': lib, 'spoken': spoken, 'canon': canon, 'inserted': n}
+
+
+def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str = '') -> dict:
+    """三层回退（历史问 / 精确+别名 / 全文兜底）→ 三源核对 → 无证据则报 L0。"""
+    root = lib_path(pool, lib)
+    res = {'lib': lib, 'q': q, 'layer': '', 'terms': [], 'alias_used': [],
+           'answers': [], 'fallback': '', 'nearest': [], 'note': ''}
+
+    c = connect(pool, lib)
+    al = [dict(r) for r in c.execute("SELECT spoken,canon FROM alias WHERE lib=?", (lib,)).fetchall()]
+    hist = []
+    if use_log:
+        for r in c.execute("SELECT * FROM qa_log WHERE lib=? ORDER BY id DESC LIMIT 60", (lib,)).fetchall():
+            if _sim(q, r['q']) >= 0.8 and (r['layer'] or '').startswith(('L1', 'L2')):
+                hist.append(dict(r))
+    c.close()
+
+    for r in al:
+        if r['spoken'] and r['spoken'] in q:
+            res['alias_used'].append(f'{r["spoken"]}→{r["canon"]}')
+    extra = [r['canon'] for r in al if r['spoken'] and r['spoken'] in q]
+    terms = _extract_terms(pool, lib, q, extra)
+    res['terms'] = terms
+
+    def verify(rows, layer):
+        out = []
+        for r in rows:
+            item = {'fact_id': r['id'], 'statement': r['statement'], 'topic': r.get('topic') or '',
+                    'source': r.get('source_path') or '', 'anchor': r.get('anchor') or '',
+                    'status': r.get('status') or '', 'verified': False, 'mode': '', 'quote_line': ''}
+            try:
+                pk = peek(pool, lib, fid=r['id'], max_chars=6000)
+                head = strip_md(norm(r['statement']))[:12]
+                if head and head in strip_md(norm(pk['text'])):
+                    item['verified'] = True
+                    item['mode'] = pk['mode']
+                    for ln in pk['text'].splitlines():
+                        if head in strip_md(norm(ln)):
+                            item['quote_line'] = ln.strip()[:160]
+                            break
+            except SystemExit:
+                item['mode'] = 'no_source'
+            if item['verified']:
+                out.append(item)
+        if out:
+            res['layer'] = layer
+            res['answers'] = out[:limit]
+        return bool(out)
+
+    # 1) 历史同问：复用上次结论，但必须重新核对原文
+    if hist:
+        ids = []
+        for h in hist[:3]:
+            try:
+                ids += [int(x) for x in json.loads(h['fact_ids'] or '[]')]
+            except Exception:
+                pass
+        if ids:
+            c = connect(pool, lib)
+            qs = ','.join('?' * len(ids))
+            rows = [dict(r) for r in c.execute(
+                f"SELECT * FROM fact WHERE lib=? AND id IN ({qs}) AND status!='已推翻'",
+                (lib, *ids)).fetchall()]
+            c.close()
+            if verify(rows, 'L1-历史同问'):
+                res['note'] = '命中历史问答记录，已按原文复核'
+
+    # 2) 精确 + 别名
+    if not res['answers']:
+        rows = _search(pool, lib, terms, limit=limit * 2)
+        if rows:
+            hard = [r for r in rows if any(t in norm((r['statement'] or '') + (r['topic'] or '')) for t in terms)]
+            if len(hard) < len(rows):
+                res['note'] = f'丢弃 {len(rows) - len(hard)} 条只在证据句命中的条目（防答非所问）'
+            rows = hard
+            verify(rows, 'L2-别名扩展' if res['alias_used'] else 'L1-精确')
+            if not res['answers']:
+                res['note'] = '库里有相近条目，但指针回原文核对未通过，已降级'
+
+    # 3) 全文兜底（只有库内没答案时才读盘）
+    if not res['answers']:
+        docs = []
+        for f in sorted(root.rglob('*.md')):
+            rel = f.relative_to(root)
+            if any(p in SKIP_DIRS or p.startswith('.') for p in rel.parts):
+                continue
+            docs.append((rel.as_posix(), f.read_text(encoding='utf-8', errors='replace')))
+        ranked = []
+        for rel, txt in docs:
+            n = sum(1 for t in terms if t in txt)
+            if n:
+                ranked.append((n, rel, txt))
+        ranked.sort(key=lambda x: (-x[0], x[1]))
+        res['nearest'] = [{'doc': rel, 'hits': n} for n, rel, _ in ranked[:3]]
+        if ranked and ranked[0][0] >= 2:
+            n, rel, txt = ranked[0]
+            lines = txt.splitlines()
+            best_i, best_n = 0, -1
+            for i, ln in enumerate(lines):
+                k = sum(1 for t in terms if t in ln)
+                if k > best_n:
+                    best_i, best_n = i, k
+            a, b = max(0, best_i - 1), min(len(lines), best_i + 2)
+            res['layer'] = 'L3-全文兜底'
+            res['fallback'] = '\n'.join(lines[a:b]).strip()[:800]
+            res['note'] = f'DB 无条目，读原文定位到 {rel}（命中 {n} 个词）'
+        else:
+            res['layer'] = 'L0-无记录'
+            res['note'] = '三层都没找到，必须如实说“库里没有”，并交代查过的词'
+
+    if use_log:
+        c = connect(pool, lib)
+        c.execute('INSERT INTO qa_log(lib,q,fact_ids,digest,layer,asked_at,actor) VALUES(?,?,?,?,?,?,?)',
+                  (lib, q, json.dumps([a['fact_id'] for a in res['answers']], ensure_ascii=False),
+                   (res['answers'][0]['statement'][:120] if res['answers'] else res['fallback'][:120]),
+                   res['layer'], _now(), actor))
+        c.commit()
+        c.close()
+    return res
 
 
 # ---------------------------------------------------------------- 文档索引
