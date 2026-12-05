@@ -1,10 +1,10 @@
 # AI 信息共享池工具 · pool.py
 
 把「AI 信息共享池」——一个按项目分库、结构化沉淀经验与资料的本地方案——变成**一个可以带走的工具**：
-指定池的位置 → 浏览器里看所有项目、进展、经历、沉淀 → 勾选项目打包带走 → 一键备份到 Cloudflare R2（S3 兼容）。
+指定池的位置 → 浏览器里看所有项目、进展、经历、沉淀 → 勾选项目打包带走。
 
 **零第三方依赖**：Python 3.10+ 标准库（sqlite3 / FTS5）即可运行，不需要 `pip install`。
-A zero-dependency local web tool for a file-based, per-project knowledge pool: browse, search, lint, package, back up (S3/R2), and hand any project library to any AI with a per-library prompt.
+A zero-dependency local web tool for a file-based, per-project knowledge pool: browse, search, lint, package, and hand any project library to any AI with a per-library prompt.
 
 ## 它解决什么问题
 
@@ -20,7 +20,6 @@ A zero-dependency local web tool for a file-based, per-project knowledge pool: b
 | 一行留痕 + 一致性台账 | `log` |
 | 按项目勾选打包 `.poolpkg`（manifest + sha256 + 体检结论），三策略导入 | `export` / `import` / 网页 |
 | 从零初始化一个标准池（给没用过的人） | `init`（交互向导）/ 网页「一键建池」 |
-| 云备份到 Cloudflare R2 或任何 S3 兼容存储（rclone） | `backup init\|push\|pull\|ls\|check` |
 | 只读静态站导出，拷 U 盘双击可看 | `site` |
 
 ## 快速开始
@@ -53,20 +52,19 @@ Windows 也可以双击 `启动.bat`。整个文件夹拷到任何盘、任何�
 | `site <池> [-o dist]` | 导出只读静态站 |
 | `newlib <池> <项目名>` | 新建标准项目库骨架（每节带「写什么」提示，自带 AI 入口） |
 | `init <目录> [--name] [--owner] [--demo\|--no-demo] [--yes]` | 从零铺一个标准池 |
-| `doctor` | 环境自检（Python / FTS5 / 模板 / 写权限 / rclone） |
+| `doctor` | 环境自检（Python / FTS5 / 模板 / 前端文件 / 写权限 / 配置池路径） |
 | `kit-snapshot <池>` | 把当前池的机制区固化为自己的模板包 |
-| `backup <池> init\|push\|pull\|ls\|check` | 云备份（rclone / Cloudflare R2） |
 
 ## 网页里能做什么
 
-七个视图：总览（评分环、17 周活跃热力图、每库改动走势）、项目库（目录活跃度、目录树、最近改动）、文档（正文 + 大纲联动）、时间线、规范体检、待补充总账、设置（换池 / 端口 / R2 / 重建索引 / 建池 / 导入）。
+七个视图：总览（评分环、17 周活跃热力图、每库改动走势）、项目库（目录活跃度、目录树、最近改动）、文档（正文 + 大纲联动）、时间线、规范体检、待补充总账、设置（换池 / 端口 / 重建索引 / 建池 / 导入）。
 弹层：一键建池向导、新建项目库、导入（拖拽 + 冲突策略）、导出（勾库打包）、文件夹浏览、**⇪ AI 入口**（展示该库 00-7 代码块 + 绝对路径，一键复制）、命令面板（`Ctrl+K`）。
 
 ## 目录
 
 ```
 ├── pool.py            # CLI 入口
-├── app\               # scan / md2html / check / pack / search / server / site / backup / aientry / normalize
+├── app\               # scan / md2html / check / pack / search / server / site / aientry / normalize / db
 ├── web\               # 前端（index.html / style.css / app.js），服务与静态站共用
 ├── templates\         # 通用匿名模板包（init 默认用它，任何人可用；含示例项目库）
 ├── data\              # 运行时生成：config.json、pool.db 索引缓存、backups\（不入库）
