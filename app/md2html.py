@@ -15,7 +15,13 @@ from urllib.parse import quote
 
 ALLOWED_TAGS = ('u', 'b', 'i', 'em', 'strong', 'br', 'sup', 'sub', 'kbd', 'mark')
 
-RE_FENCE = re.compile(r'^```(\w*)\s*$')
+RE_FENCE = re.compile(r'^(`{3,})[ \t]*([\w-]*)[ \t]*$')
+
+
+def _is_close(s: str, marks: int) -> bool:
+    """闭合围栏：同字符、个数不少于开启行（4 反引号可包住内部的 3 反引号示例）。"""
+    m = re.match(r'^(`{3,})[ \t]*$', s.strip())
+    return bool(m) and len(m.group(1)) >= marks
 RE_H = re.compile(r'^(#{1,6})\s+(.*)$')
 RE_UL = re.compile(r'^\s*[-*+]\s+(.*)$')
 RE_OL = re.compile(r'^\s*(\d+)[.)]\s+(.*)$')
@@ -70,10 +76,11 @@ def render(md: str, base_dir: str = '') -> str:
         # 围栏代码
         m = RE_FENCE.match(line.strip())
         if m:
-            lang = m.group(1)
+            marks = len(m.group(1))
+            lang = m.group(2)
             i += 1
             buf = []
-            while i < n and not RE_FENCE.match(lines[i].strip()):
+            while i < n and not _is_close(lines[i], marks):
                 buf.append(lines[i])
                 i += 1
             i += 1
@@ -153,12 +160,16 @@ def render(md: str, base_dir: str = '') -> str:
 
 def outline(md: str) -> list[dict]:
     res = []
-    in_fence = False
+    marks = 0          # 0 = 不在围栏里；>0 = 当前围栏的反引号个数
     for line in md.splitlines():
-        if RE_FENCE.match(line.strip()):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if not marks:
+            m = RE_FENCE.match(line.strip())
+            if m:
+                marks = len(m.group(1))
+                continue
+        else:
+            if _is_close(line, marks):
+                marks = 0
             continue
         m = RE_H.match(line)
         if m:

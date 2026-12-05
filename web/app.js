@@ -570,7 +570,11 @@ async function openAiEntry(lib) {
   let doc;
   try { doc = await loadDocAny(path); } catch (e) { toast('打不开：' + e.message, 'bad'); return; }
   const dom = new DOMParser().parseFromString(doc.html || '', 'text/html');
-  const code = dom.querySelector('pre code');
+  // 00-7 正文是最大的那个代码块；正文里还嵌着 3 反引号的"标记块写法"示例，
+  // 取第一个会拿到示例（94 字），所以按长度取最长那块。
+  const codes = Array.from(dom.querySelectorAll('pre code'));
+  codes.sort((a, b) => b.textContent.length - a.textContent.length);
+  const code = codes[0] || null;
   const prompt = code ? code.textContent : '';
   const mask = openModal(`AI 入口 · ${lib.name}`, `
     <div class="ai-entry">
