@@ -21,7 +21,7 @@ A zero-dependency local web tool for a file-based, per-project knowledge pool: b
 | 按项目勾选打包 `.poolpkg`（manifest + sha256 + 体检结论），三策略导入 | `export` / `import` / 网页 |
 | 从零初始化一个标准池（给没用过的人） | `init`（交互向导）/ 网页「一键建池」 |
 | 云备份到 Cloudflare R2 或任何 S3 兼容存储（rclone） | `backup init\|push\|pull\|ls\|check` |
-| 只读静态站导出，拷 U 盘双击可看 | `site` |
+| 只读静态站导出，拷 U 盘双击可看（**仅用于分发**：一次性快照，不随源码/文档更新；自己看池一律用 `serve`） | `site` |
 
 ## 快速开始
 
@@ -42,7 +42,7 @@ Windows 也可以双击 `启动.bat`。整个文件夹拷到任何盘、任何�
 
 | 命令 | 说明 |
 |---|---|
-| `serve <池> [--port 8765] [--no-browser]` | 本地服务（只绑 127.0.0.1） |
+| `serve <池> [--port 8765] [--no-browser]` | 本地服务（只绑 127.0.0.1）。同池已在跑时不再起第二个实例，直接开浏览器；端口被别的池占着则自动顺延 |
 | `check <池>` | 规范体检：骨架 / 必备索引 / 元信息头 / 溯源覆盖 / 偏差声明 / 空目录 |
 | `aientry <池> [--libs a,b] [--force]` | 按库生成 / 刷新 AI 入口 `00-7_AI接手提示词.md`，并挂到库 README；搬家后 `--force` 刷路径 |
 | `normalize <池> [--dry-run] [--no-backup]` | 不合规库 → 合规：改名归位、补 00-0~00-5、补目录占位、改写引用、补 README 元信息；自动整库备份 |

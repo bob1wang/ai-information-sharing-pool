@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -398,11 +399,57 @@ class Handler(BaseHTTPRequestHandler):
             tmp.unlink(missing_ok=True)
 
 
+def _probe(port: int):
+    """端口上若已有本工具的服务，返回它的 /api/pool；否则 None。"""
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/pool', timeout=2) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _same_root(a: str, b: str) -> bool:
+    try:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def serve(root: str, port: int = 8765, open_browser: bool = True):
+    # 端口上已经在跑本工具的服务时，别再起第二个实例——直接打开浏览器。
+    # 这是"双击打开信息池"的常态：上次的服务没关，重复双击不该报错。
+    info = _probe(port)
+    if info is not None:
+        if _same_root(info.get('root', ''), root):
+            url = f'http://127.0.0.1:{port}/'
+            print(f'[已在运行] 这个池的服务就在这里：{url}')
+            if open_browser:
+                try:
+                    import webbrowser
+                    webbrowser.open(url)
+                except Exception:  # noqa: BLE001
+                    pass
+            return 0
+        # 端口被别的池占着：往后找一个空端口，不打断对方
+        alt = None
+        for p in range(port + 1, port + 20):
+            if _probe(p) is None:
+                alt = p
+                break
+        if alt is None:
+            print(f'[占用] 端口 {port} 上是另一个池：{info.get("root")}，且 20 个端口内没有空位')
+            return 2
+        print(f'[占用] 端口 {port} 上是另一个池：{info.get("root")}，改用 {alt}')
+        port = alt
+
     Handler.ctx = Context(root)
     stats = Handler.ctx.searcher.build()
     print(f'[索引] {stats}')
-    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    try:
+        httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    except OSError as e:
+        print(f'[失败] 端口 {port} 无法监听：{e}')
+        return 2
     url = f'http://127.0.0.1:{port}/'
     print(f'[服务] 池：{root}')
     print(f'[服务] 打开：{url}   (Ctrl+C 停止)')
@@ -418,3 +465,4 @@ def serve(root: str, port: int = 8765, open_browser: bool = True):
         print('\n[停止]')
     finally:
         httpd.server_close()
+    return 0

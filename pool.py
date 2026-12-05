@@ -30,6 +30,22 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+# pythonw 启动时没有控制台，sys.stdout/stderr 是 None，任何 print 都会直接崩。
+# "双击打开信息池"走的就是 pythonw，所以这里统一兜底到临时日志文件。
+if sys.stdout is None or sys.stderr is None:
+    import tempfile
+    try:
+        _log = open(Path(tempfile.gettempdir()) / 'pool_serve.log', 'a', encoding='utf-8', buffering=1)
+    except Exception:  # noqa: BLE001
+        class _Null:
+            def write(self, *_a): return 0
+            def flush(self): pass
+        _log = _Null()
+    if sys.stdout is None:
+        sys.stdout = _log
+    if sys.stderr is None:
+        sys.stderr = _log
+
 from app.check import check_pool, check_links   # noqa: E402
 from app.pack import export_libs, import_package, inspect_package  # noqa: E402
 from app.scan import scan_pool            # noqa: E402
@@ -75,6 +91,12 @@ def cmd_check(args):
 
 
 def cmd_serve(args):
+    from app.server import _probe, _same_root, serve
+    # 这个池已经在跑：别再刷新一遍 00-7、也别起第二个实例，直接开浏览器。
+    # "打开信息池"是高频随手动作，重复双击不该有副作用。
+    running = _probe(args.port)
+    if running is not None and _same_root(running.get('root', ''), args.pool):
+        return serve(args.pool, args.port, open_browser=not args.no_browser)
     # 启动前先刷新每库的 AI 入口提示词：路径、文件清单、规矩都随工具版本走，
     # 免得"工具更新了、发给别的 AI 的还是旧提示词"（2026-12-04）。
     if not getattr(args, 'no_refresh_entry', False):
@@ -89,9 +111,7 @@ def cmd_serve(args):
                 print(msg)
         except Exception as e:
             print(f'! AI 入口刷新失败（不影响服务启动）：{e}')
-    from app.server import serve
-    serve(args.pool, args.port, open_browser=not args.no_browser)
-    return 0
+    return serve(args.pool, args.port, open_browser=not args.no_browser)
 
 
 def cmd_export(args):
