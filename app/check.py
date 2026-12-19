@@ -42,7 +42,8 @@ def check_library(lib: Path) -> dict:
     md = [p for p in lib.rglob('*.md') if not any(x in SKIP for x in p.parts)]
     # 溯源口径（2026-12-19 修正）：只算正文文档（排除 00 索引与 README，它们是导航不是事实载体）；
     # 标记认 [S编号] 或头部「事实来源/来源：」册级声明（推送助手明示不设 Sxx、用册级声明，不算缺失）
-    content = [p for p in md if not p.relative_to(lib).parts[0].startswith('00_') and p.name != 'README.md']
+    content = [p for p in md if not p.relative_to(lib).parts[0].startswith('00_') and p.name != 'README.md'
+               and '状态：骨架' not in read_text(p)[:500]]  # 骨架占位文档不计溯源分母
     def _sourced(p):
         t = read_text(p)
         head = re.sub(r'事实来源：无[^\n]*', '', t[:2000])

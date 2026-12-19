@@ -1,0 +1,12 @@
+﻿# 双载体 DB 是 MD 的投影，可重建，不入 git（CSV 导出入 git）
+*/_db/*.db
+*/_db/*.db-journal
+*/_db/*.db-wal
+*/_db/*.db-shm
+# 追溯码库自带的嵌套仓库
+追溯码/.git/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+desktop.ini

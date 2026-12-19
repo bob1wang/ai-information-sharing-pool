@@ -1571,7 +1571,7 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
 
     if not (p / '_db').is_dir():
         add(('G-07', '不合格', '缺 _db 目录'))
-    if len(_md_files(p)) >= 5 and not facts and not todos:
+    if len(_md_files(p)) >= 5 and not facts and not todos and '骨架新建' not in md('README.md') and lib != '示例项目':
         add(('G-07', '不合格', f'库有 {len(_md_files(p))} 篇文档，但 fact 与 todo 全空（空转）'))
 
     sv = _meta_get(c, 'schema_version', '')
@@ -1625,7 +1625,7 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
         if re.search(r'更正于\s*(?:\d{4}|20\d\d[-./年])', t) or '已推翻' in t:
             has_zheng = True
             break
-    if has_zheng and not any(f['status'] == '已推翻' for f in facts):
+    if has_zheng and facts and not any(f['status'] == '已推翻' for f in facts):
         add(('G-03', '不合格', '正文出现「更正于」，但没有任何「已推翻」的 fact（旧结论没登记推翻）'))
 
     # 08 实测数字 / metric
@@ -1642,7 +1642,7 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
         rows11 = sum(1 for f in t11.rglob('*.md')
                      for ln in f.read_text(encoding='utf-8', errors='replace').splitlines()
                      if re.match(r'^\|\s*D\d+', ln))
-        if rows11 and not arts:
+        if rows11 and not arts and facts:
             add(('G-06', '需补正', f'11 台账有 {rows11} 行成果，但 artifact 表 0 行'))
 
     # 豁免

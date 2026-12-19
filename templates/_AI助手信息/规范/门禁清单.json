@@ -1,0 +1,19 @@
+{
+  "说明": "门禁清单：gated_libs 内的库，小改/大改 begin 前必须先跑 pool.py gate 领访问码，读完 docs 里的必读外链并答对随机探针，begin 校验配对后发结果码，finish 再验配对。新增必读外链往 docs 加一行；推广到某库往 gated_libs 加库名并重跑 aientry。",
+  "gated_libs": [
+    "示例项目"
+  ],
+  "docs": [
+    {
+      "label": "AI核心规则_一页纸",
+      "path": "_AI助手信息/规范/AI核心规则_一页纸.md"
+    },
+    {
+      "label": "pool命令手册",
+      "path": "_AI助手信息/规范/pool命令手册.md"
+    }
+  ],
+  "probes": 3,
+  "expiry_hours": 4,
+  "max_attempts": 3
+}

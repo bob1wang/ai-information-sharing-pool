@@ -213,7 +213,31 @@ def cmd_newlib(args):
         '# 项目成果总表\n\n> 交付了什么、在哪、谁验的；下线也要留行。\n\n'
         '| 编号 | 交付物 | 位置 | 交付日期 | 验收人 | 状态 |\n|---|---|---|---|---|---|\n| D1 | （待填） | — | — | — | 草案 |\n',
         encoding='utf-8')
-    print(f'已生成项目库骨架：{lib}')
+    # 门禁登记 + DB 初始化（与现行池机制完全一致）
+    man_p = root / '_AI助手信息' / '规范' / '门禁清单.json'
+    try:
+        man = json.loads(man_p.read_text(encoding='utf-8')) if man_p.exists() else {'gated_libs': [], 'docs': []}
+        if name not in man.setdefault('gated_libs', []):
+            man['gated_libs'].append(name)
+            man_p.parent.mkdir(parents=True, exist_ok=True)
+            man_p.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception as e:
+        print(f'（门禁登记跳过：{e}）')
+    try:
+        dbmod.init_lib(root, name)
+        dbmod.add(root, name, 'event', summary=f'新建项目库「{name}」骨架（已登记门禁）',
+                  source='README.md', actor='pool.py newlib')
+    except Exception as e:
+        print(f'（DB 初始化跳过：{e}）')
+    try:
+        import time as _t
+        _log = root / '_AI助手信息' / '工作留痕' / f"{_t.strftime('%Y-%m-%d')}.md"
+        _log.parent.mkdir(parents=True, exist_ok=True)
+        with _log.open('a', encoding='utf-8') as fh:
+            fh.write(f"\n## {_t.strftime('%H:%M')} · 新建项目库「{name}」\n\n- **操作**：pool.py newlib 生成骨架，已登记门禁、DB 已初始化\n")
+    except Exception:
+        pass
+    print(f'已生成项目库骨架：{lib}（已登记门禁，DB 已初始化）')
     r = aientry.gen_lib(root, lib)
     print(f'  AI 入口：00_索引与导读/00-7_AI接手提示词.md（{r["action"]}），README 已挂「AI 入口」行')
     print(f'  下一步：填 README 第一节与 00-4 待补充总账；有内容后跑 pool.py check "{root}"；'
@@ -265,6 +289,8 @@ def write_index_stubs(lib: Path, name: str):
         '00-2_来源与可追溯性对照表.md': '# 来源与可追溯性对照表\n\n| 编号 | 来源 | 类型 | 位置 | 支撑的事实 |\n|---|---|---|---|---|\n| `[S01]` | （待填） | 会话口述 | — | — |\n',
         '00-3_自拟项清单.md': '# 自拟项清单\n\n| 编号 | 自拟内容 | 所在位置 | 依据 |\n|---|---|---|---|\n',
         '00-4_待补充与未决事项总表.md': '# 待补充与未决事项总表\n\n| 编号 | 事项 | 为什么重要 | 状态 |\n|---|---|---|---|\n| `A01` | 项目目标与边界 | 决定后面所有内容 | 待补充 |\n',
+        '00-0_编号映射与规范偏差.md': '# 00-0 · 编号映射与规范偏差\n\n> 与标准骨架不一致之处登记在此。\n\n| # | 偏差 | 现状 | 处理 |\n|---|---|---|---|\n| — | 暂无 | — | — |\n',
+        '00-6_交接完成测试.md': '# 00-6 · 交接完成测试\n\n> 接手者开卷作答，每题 20 分，≥85 通过；答案须附出处，无出处计 0 分；得分由判分人回填，不自报。\n\n## 题目\n\n1. 【待补充】有内容后按本库 fact 出 5 道探针题并附答案要点。\n\n## 评分表\n\n| 日期 | 接手者 | 得分 | 判分人 | 备注 |\n|---|---|---|---|---|\n',
         '00-5_接手快速上手指南.md': f'# 接手快速上手指南\n\n## 一句话\n\n【待补充】\n\n## 阅读顺序\n\n1. README → 2. 00-4 欠账 → 3. 01-1 定位\n\n## 动手前红线\n\n| 红线 | 说明 |\n|---|---|\n| 不改 10_原始资料 | 证据原件只读 |\n| 凭证不入库 | 密码/Key 一律不写 |\n',
     }
     for fn, body in docs.items():
@@ -356,7 +382,7 @@ def cmd_init(args):
         shutil.copytree(tpl / DEMO_NAME, root / DEMO_NAME)
 
     # 3) 机制区必需子目录 + 当日留痕
-    for sub in ('工作留痕', '规范', '能力配置'):
+    for sub in ('工作留痕', '规范', '能力配置', '会话', '门禁', '抽检', '巡检'):
         (root / '_AI助手信息' / sub).mkdir(parents=True, exist_ok=True)
 
     # 4) 变量渲染（文本文件全量替换）
@@ -413,6 +439,25 @@ def cmd_init(args):
             print(f'  已记住池路径：{cfg_p}')
     except Exception as e:  # 配置写不进去不影响池本身
         print(f'  （配置未写入：{e}）')
+
+    # 6.5) 复刻机制：示例库瘦身入口 + DB 初始化 + git 入仓
+    if with_demo and (root / DEMO_NAME).is_dir():
+        try:
+            aientry.gen_lib(root, root / DEMO_NAME)
+            dbmod.init_lib(root, DEMO_NAME)
+            dbmod.add(root, DEMO_NAME, 'event', summary='池初始化：示例项目样板库就绪',
+                      source='README.md', actor='pool.py init')
+        except Exception as e:
+            print(f'（示例库入口/DB 初始化跳过：{e}）')
+    try:
+        subprocess.run(['git', 'init', '-b', 'main', str(root)], capture_output=True, timeout=30)
+        subprocess.run(['git', '-C', str(root), 'add', '-A'], capture_output=True, timeout=60)
+        subprocess.run(['git', '-C', str(root), '-c', 'user.name=pool.py', '-c', 'user.email=pool@localhost',
+                        'commit', '-m', 'init: AI 信息共享池骨架（含核心规则一页纸/命令手册/门禁清单）'],
+                       capture_output=True, timeout=60)
+        print('  git 已入仓（main，首个提交）')
+    except Exception as e:
+        print(f'（git 初始化跳过：{e}）')
 
     # 7) 自检 + 下一步
     try:
@@ -495,7 +540,11 @@ def cmd_kit(args):
             continue
         dst = KIT / it
         if p.is_dir():
-            shutil.copytree(p, dst, dirs_exist_ok=True)
+            # 运行时与个人数据不进模板包：会话/门禁/抽检/巡检/归档/pool.json/带日期留痕
+            def _ignore(dirpath, names):
+                skip = {'会话', '门禁', '抽检', '巡检', '归档', 'pool.json'}
+                return [n for n in names if n in skip or re.match(r'20\d\d-\d\d-\d\d\.md$', n)]
+            shutil.copytree(p, dst, dirs_exist_ok=True, ignore=_ignore)
         else:
             shutil.copy2(p, dst)
         n += 1
