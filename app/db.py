@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS metric (
   anchor        TEXT DEFAULT '',
   measured_at   TEXT DEFAULT '',
   match_mode    TEXT DEFAULT 'exact',
+  status        TEXT DEFAULT '有效',
+  superseded_by INTEGER DEFAULT NULL,
+  supersede_note TEXT DEFAULT '',
   created_at    TEXT NOT NULL,
   actor         TEXT DEFAULT ''
 );
@@ -243,6 +246,16 @@ def connect(pool, lib: str, create: bool = False) -> sqlite3.Connection:
     c = sqlite3.connect(str(dbp))
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys = ON')
+    # metric 作废机制迁移（2026-12-19）：旧库补 status/superseded_by/supersede_note
+    try:
+        cols = {r[1] for r in c.execute('PRAGMA table_info(metric)')}
+        for col, ddl in (('status', "TEXT DEFAULT '有效'"), ('superseded_by', 'INTEGER DEFAULT NULL'),
+                         ('supersede_note', "TEXT DEFAULT ''")):
+            if cols and col not in cols:
+                c.execute(f'ALTER TABLE metric ADD COLUMN {col} {ddl}')
+        c.commit()
+    except sqlite3.Error:
+        pass
     return c
 
 
@@ -271,6 +284,14 @@ def find_quote(text: str, quote: str) -> str | None:
         return 'soft'
     return None
 
+
+def _rel_to_lib(pool, lib: str, path: Path) -> str:
+    """出处相对路径：库内文件用库相对，池级文件（_AI助手信息等）用 ../ 相对。"""
+    base = lib_path(pool, lib)
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        return '../' + path.relative_to(Path(pool).resolve()).as_posix()
 
 def read_rel(pool, lib: str, rel: str) -> tuple[Path, str]:
     """把 --from 解析成库内绝对路径；同时兼容"相对池根"与"绝对路径"。"""
@@ -415,7 +436,7 @@ def add(pool, lib: str, table: str, **kw) -> dict:
     if not src:
         raise SystemExit('✗ 缺 --from（出处文件）：DB 里每一行都要能回到 MD')
     path, text = read_rel(pool, lib, src)
-    rel = path.relative_to(lib_path(pool, lib)).as_posix()
+    rel = _rel_to_lib(pool, lib, path)
     mode, warns = _check_common(lib, table, statement, rel, text, kw.get('quote') or statement)
 
     if table == 'fact':
@@ -578,6 +599,39 @@ def supersede(pool, lib: str, old_id: int, new_id: int, note: str = '') -> dict:
     return {'old': old_id, 'new': new_id}
 
 
+
+def metric_supersede(pool, lib: str, old_id: int, new_id: int, note: str = '') -> dict:
+    """metric 作废：旧值置「已推翻」并指向新值，不删行（与 fact supersede 同规矩）。"""
+    c = connect(pool, lib)
+    old = c.execute('SELECT * FROM metric WHERE id=?', (old_id,)).fetchone()
+    new = c.execute('SELECT * FROM metric WHERE id=?', (new_id,)).fetchone()
+    if not old or not new:
+        raise SystemExit('✗ 旧 metric 或新 metric 不存在')
+    if (new['status'] or '有效') != '有效':
+        raise SystemExit('✗ 新 metric 不是「有效」状态，不能作为替代目标')
+    if (old['status'] or '有效') == '已推翻':
+        raise SystemExit(f'✗ metric#{old_id} 已作废（superseded_by → {old["superseded_by"]}），不重复作废')
+    c.execute('UPDATE metric SET status="已推翻", superseded_by=?, supersede_note=? WHERE id=?',
+              (new_id, note or f'由 metric#{new_id} 取代', old_id))
+    c.commit(); c.close()
+    return {'old': old_id, 'new': new_id}
+
+
+def resolve_contradiction(pool, lib: str, cid: int, note: str = '', arbiter: str = '') -> dict:
+    """关闭一条 contradiction：status→已裁决，写 resolved_at；不删行，历史保留。"""
+    c = connect(pool, lib)
+    row = c.execute('SELECT * FROM contradiction WHERE id=?', (cid,)).fetchone()
+    if not row:
+        raise SystemExit('✗ contradiction 不存在')
+    if row['status'] == '已裁决':
+        raise SystemExit('✗ 该 contradiction 已裁决，不重复关闭')
+    now = _now()
+    c.execute('UPDATE contradiction SET status="已裁决", resolved_at=?, note=?, arbiter=? WHERE id=?',
+              (now, note or row['note'], arbiter or row['arbiter'], cid))
+    c.commit(); c.close()
+    return {'id': cid, 'resolved_at': now}
+
+
 # ---------------------------------------------------------------- query
 PROTECTED = re.compile(r'^\s*(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum)\b', re.I)
 
@@ -597,7 +651,10 @@ def query(pool, lib: str, sql: str = '', table: str = 'fact', topic: str = '',
     if topic and table in ('fact', 'metric', 'contradiction'):
         where.append('topic LIKE ?')
         args.append(f'%{topic}%')
-    if status and table in ('fact', 'todo', 'contradiction'):
+    if table == 'metric':
+        where.append('status=?')
+        args.append(status or '有效')  # 默认只查现行值，旧快照用 --status 已推翻 查
+    elif status and table in ('fact', 'todo', 'contradiction'):
         where.append('status=?')
         args.append(status)
     if grep:
@@ -738,7 +795,7 @@ def peek(pool, lib: str, fid: int | None = None, rel: str = '', anchor: str = ''
         mode = 'whole_first'
     return {'lib': lib, 'source': src, 'anchor': anc, 'mode': mode,
             'chars': len(body), 'text': body,
-            'file': path.relative_to(lib_path(pool, lib)).as_posix()}
+            'file': _rel_to_lib(pool, lib, path)}
 
 
 # ---------------------------------------------------------------- 问答：三层回退 + 三源核对
@@ -1123,7 +1180,7 @@ def _validate(pool, lib, table, kw) -> tuple[str, list]:
     if not src:
         raise SystemExit('✗ 缺 source（每条都要能回到 MD）')
     path, text = read_rel(pool, lib, src)
-    rel = path.relative_to(lib_path(pool, lib)).as_posix()
+    rel = _rel_to_lib(pool, lib, path)
     mode, warns = _check_common(lib, table, statement, rel, text, kw.get('quote') or statement)
     if table == 'fact':
         if (kw.get('claim_type') or '') not in CLAIM_TYPES:
@@ -1221,7 +1278,7 @@ def touch(pool, lib: str, fid: int, quote: str = '', source: str = '') -> dict:
     if quote:                                      # 给了新证据就照样过 D8
         src = (source or row['source_path']).replace('\\', '/')
         path, text = read_rel(pool, lib, src)
-        _check_common(lib, 'fact', quote, path.relative_to(lib_path(pool, lib)).as_posix(), text, quote)
+        _check_common(lib, 'fact', quote, _rel_to_lib(pool, lib, path), text, quote)
     else:                                          # 没给新原文也要留一条记录，否则 evidence_count 与 quotes 对不上（G-14）
         src = (source or row['source_path'])
         quote = row['statement']
@@ -1463,6 +1520,8 @@ def check_lib(pool, lib: str, day: str | None = None) -> dict:
             add(('G-15', '不合格', f'fact#{f["id"]} 自拟(T3)被写成「事实」'))
         if f['claim_type'] not in ('事实', '判断', '预测', '直觉'):
             continue
+        if f['status'] == '已推翻':
+            continue  # D8 只验现行条目；已推翻条目写入时已验，原文可随文档更新消失（D2 验 superseded_by）
         mode = find_quote(md(f['source_path']), f['statement'])
         if not mode:
             add(('D8', '不合格', f'fact#{f["id"]} 在 MD 中找不到逐字原文：{f["statement"][:30]}'))

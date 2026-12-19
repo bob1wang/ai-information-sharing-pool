@@ -40,8 +40,15 @@ def check_library(lib: Path) -> dict:
         meta_hit = sum(1 for k in META_KEYS if k in head)
 
     md = [p for p in lib.rglob('*.md') if not any(x in SKIP for x in p.parts)]
-    sxx = sum(1 for p in md if re.search(r'\[S\d', read_text(p)))
-    sxx_ratio = (sxx / len(md)) if md else 0
+    # 溯源口径（2026-12-19 修正）：只算正文文档（排除 00 索引与 README，它们是导航不是事实载体）；
+    # 标记认 [S编号] 或头部「事实来源/来源：」册级声明（推送助手明示不设 Sxx、用册级声明，不算缺失）
+    content = [p for p in md if not p.relative_to(lib).parts[0].startswith('00_') and p.name != 'README.md']
+    def _sourced(p):
+        t = read_text(p)
+        head = re.sub(r'事实来源：无[^\n]*', '', t[:2000])
+        return bool(re.search(r'\[S\d', t) or re.search(r'事实来源|来源[:：]', head))
+    sxx = sum(1 for p in content if _sourced(p))
+    sxx_ratio = (sxx / len(content)) if content else 0
 
     dev = any(p.is_file() and '编号映射与规范偏差' in p.name for p in lib.rglob('*.md'))
 
@@ -60,7 +67,8 @@ def check_library(lib: Path) -> dict:
              + (5 if empty == 0 else max(0, 5 - empty)))
 
     if skel_ok and not missing and not old and meta_hit == 4:
-        grade = '合规'
+        # 溯源单项下限：低于 30% 不许被总分掩盖（2026-12-19 P1）
+        grade = '合规' if sxx_ratio >= 0.3 else '合规（溯源红）'
     elif dev and meta_hit >= 3:
         grade = '声明式合规'
     else:
@@ -88,7 +96,7 @@ def check_library(lib: Path) -> dict:
         'required_missing': missing,
         'required_old': old,
         'meta': f'{meta_hit}/4',
-        'sxx': f'{round(sxx_ratio * 100)}% ({sxx}/{len(md)})',
+        'sxx': f'{round(sxx_ratio * 100)}% ({sxx}/{len(content)})',
         'sxx_ratio': round(sxx_ratio, 3),
         'dev': '有' if dev else '无',
         'empty_dirs': empty,
@@ -111,7 +119,7 @@ def check_pool(root: str | Path) -> dict:
     avg = round(sum(l['score'] for l in libs) / len(libs)) if libs else 0
     return {'root': str(root), 'checked_at': time.strftime('%Y-%m-%d %H:%M:%S'),
             'libraries': libs, 'grades': grades, 'avg_score': avg,
-            'need_fix': [l['name'] for l in libs if l['grade'] == '待整改']}
+            'need_fix': [l['name'] for l in libs if l['grade'] in ('待整改', '合规（溯源红）')]}
 
 
 def check_links(root: str | Path) -> list[dict]:

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
@@ -182,18 +183,59 @@ def _dedupe_notes(notes: list[str]) -> list[str]:
     return list(reversed(kept))
 
 
+def _core_rules(root: Path, tool: Path, lib_name: str) -> tuple[str, str]:
+    """读池级核心页并替换占位符，生成期内嵌进 00-7（方案C：单一来源+全文内嵌）。"""
+    core = root / '_AI助手信息' / '规范' / 'AI核心规则_一页纸.md'
+    if not core.exists():
+        return '（核心页缺失：_AI助手信息/规范/AI核心规则_一页纸.md，请先补建）', '缺失'
+    text = _read(core)
+    m = re.search(r'\*\*版本\*\*：\s*(v[\d.]+)', text)
+    ver = m.group(1) if m else '未标版本'
+    body = text.split('\n\n', 2)[-1] if text.startswith('# ') else text
+    body = body.replace('{tool}', str(tool)).replace('{root}', str(root)).replace('{lib}', lib_name)
+    return body.strip(), ver
+
+
+def _gate_info(root: Path, lib_name: str) -> dict | None:
+    """门禁清单里启用了本库则返回清单，否则 None。启用门禁的库 00-7 瘦身：细则外移核心页，靠访问码探针强制先读。"""
+    f = root / '_AI助手信息' / '规范' / '门禁清单.json'
+    if not f.exists():
+        return None
+    try:
+        man = json.loads(_read(f))
+    except Exception:
+        return None
+    return man if lib_name in (man.get('gated_libs') or []) else None
+
 def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order: list[str] | None = None) -> str:
     today = time.strftime('%Y-%m-%d')
     tool = Path(__file__).resolve().parent.parent / 'pool.py'   # 本机工具绝对路径，命令可直接复制运行
     order = order or _order(lib)
     order_s = '\n'.join(f'  {i + 1}. {x}' for i, x in enumerate(order))
+    core_s, core_ver = _core_rules(root, tool, lib.name)
+    gate = _gate_info(root, lib.name)
+    if gate:
+        docs_s = '\n'.join(f"  - {root / d['path']}（{d['label']}）" for d in gate.get('docs') or [])
+        core_s = f'''本库已启用**门禁**：核心规则细则不在本文件内嵌，存放在必读外链里。不读外链就过不了开工门禁，过不了门禁就报不了完成。
+必读外链（全部读完再动手）：
+{docs_s}
+流程（小改/大改必走，只读问答豁免）：
+1. 领访问码：`python "{tool}" gate "{root}" --lib {lib.name} --ai <你的名字>` —— 输出一次性访问码 + 随机探针；
+2. 读完必读外链，按探针逐字抄出对应原句；
+3. 开工登记：`python "{tool}" begin "{root}" --lib {lib.name} --ai <你的名字> --task "<任务>" --tier 小改 --gate <访问码> --answer "<第1题原句>" --answer "<第2题原句>" --answer "<第3题原句>"` —— 配对通过才登记会话并发结果码；
+4. 收口：`python "{tool}" finish "{root}" --lib {lib.name} --title "<标题>" --summary "<分级+一句话>" --ai <你的名字>` —— finish 再验访问码/结果码配对，对不上判禁止报完成。
+访问码一次性、绑定库与执行者、4 小时过期、答错 3 次作废。不要把访问码/结果码抄给别的 AI 复用。'''
     notes = _dedupe_notes(notes)
     notes_s = '\n'.join(x if x.lstrip().startswith(('-', '*')) else f'- {x}' for x in notes) or '- （暂无）'
     return f'''你是「{lib.name}」项目的 AI。该项目的历史资料已经结构化归档，你的工作是接手并继续推进，同时**维护这个资料库本身**。
 
 【第一件事（没做这一步，后面的回答一律作废）】
-先跑一次自检，并把输出里的「体量」那一行**原样贴给用户**：
+先跑一次自检，并把开工回执五项报给用户：
 `python "{tool}" db brief "{root}" --lib "{lib.name}"`
+1. 上面输出的「体量」行**原样贴出**（数字须能与 DB 实际条数比对，不许手写）；
+2. 已读文件清单——每份贴一行关键出处（文件#节号 + 原句要点），只列文件名不算读过；
+3. 00-6 交接测试得分（回填评分表，不许自报；本库无 00-6 测试就写「无测试」，不许编分）；
+4. 工作计划（一句话）；5. 未知项（没有就写「无」）。
 
 【硬约束——违反任意一条，本次回答作废，用户会让你重来】
 1. 不许跳过上面的自检。
@@ -203,6 +245,7 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
    **任何情况下不许把 `L0-空库` 说成"这个项目没做 / 没有这回事"。**
 5. 不许编造条目编号、数字、日期、文件名。不确定就写"待查证 + 应查哪份文档"。
 6. 写库只能走 `db add / batch / touch / gap / supersede`；禁止直接改 sqlite；禁止改证据区、禁止改 MD 原文来"凑合答案"。
+7. 查命令用法看《pool命令手册》（池根 `_AI助手信息/规范/pool命令手册.md`）或跑 `--help`；**禁止读 pool.py 源码找用法**（任务本身是改工具除外）。
 漏了任何一条，不要解释、不要辩解，直接把整条回答重做一遍。
 
 【资料位置——只有这一个库】
@@ -210,8 +253,7 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
 路径：{lib}
 {desc or _desc(lib)}
 
-库内结构（真实清单，{today} 扫描）：
-{_tree(lib)}
+{'' if gate else f'库内结构（真实清单，{today} 扫描）：' + chr(10) + _tree(lib)}
 
 【强制上手流程，不得跳步】
 {order_s}
@@ -221,90 +263,11 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
 2. 不编造。没有依据的内容标【自拟】<u>…</u>；拿不准的事实标【待补充】并登记 00-4；凭证、密码、Token 不写入任何文件。
 3. 改完项目 ≠ 任务结束。改动必须同步回写本库（03 过程 / 04 决策 / 05 踩坑 / 08 验证 / 11 成果），并在池根 `_AI助手信息\\工作留痕\\<当天日期>.md` 记一条留痕。**回写完成才算任务结束。**
 
-【回写规矩】
-- 改动前先凭锚点（条目编号 / [Sxx] / 关键词）搜出"哪些文件记载了这个事实"，列成回写清单；
-- 更新 ≠ 抹除：旧值保留、加注"更正于 <日期>"，再写新值；
-- 回写后用锚点 grep 复核，确认无旧值残留；
-- 证据原件区（`10_原始资料` 及本库标注为证据的目录）一律禁改。
-
-【双载体规矩（2026-12-04 起，强制）】
-- 本库正文写 MD；能从 MD 逐字摘出的原子条目，投影到本库 `_db\\{lib.name}.db`。DB 是切片，不是第二正文。
-- 什么该写、写哪里、什么时候不写，一律查 `_AI助手信息\\规范\\信息回写标准_v1.1.md`，不凭感觉。
-
-【查库三步走（不要一上来就读文件）】
-工具路径：`{tool}`（下面的命令可直接复制运行；换了机器就换成 pool.py 的实际位置）
-
-1. 先问库：`python "{tool}" db ask "{root}" --lib "{lib.name}" --q "<你的问题原话>"`
-2. 命中后**按答案里的 `证据：<文件>#<节号>` 打开原文那一段核对**，不要只信 DB 里那一句结论；
-   也可以 `python "{tool}" db peek "{root}" --lib "{lib.name}" --id <编号> --max-chars 3000` 直接调出那一段。
-3. `db ask` 没命中，再换词查：`python "{tool}" db query "{root}" --lib "{lib.name}" --grep "词1|词2"`（可加 `--topic` 归类）。
-
-【查不到的三种结论，必须分开说】
-- `L1-精确` / `L2-别名扩展`：DB 里有条目，按上面第 2 步回原文核对后再答。
-- `L3-全文兜底`：DB 里没有条目，工具按关键词从 MD 原文抓了一段给你。**这是线索，不是结论**——
-  必须回原文读懂那一段再答；备注里写「本库还没投影（fact=0）」时，顺手把这段原文用标记块投影，下次同样的问就快了。
-- `L0-无记录`：库里有数据但没查到这个 → 可以说"**库里没有记录**"，并列出你查过的词。
-- `L0-空库`：库连 fact 都没有（多半是新库） → 只能说"**这个库还没投影**"，
-  **绝对不许说成"这个项目没做 / 没有这回事"**——这是本体系最容易犯、代价最大的一种误判。
-- **允许同一个问题换 2–3 种说法再查一遍**（口语 → 术语 → 章节名）。只查一次就断言"没有"，是误判的主要来源。
-
-【写文档的同时就投影：标记块（首选做法）】
-结论写进 MD 时，用一对注释标签把它包起来——渲染后看不见，但工具认得出，可以自动投影：
-
-```
-<!-- fact topic=数据库迁移 claim_type=事实 trust=T1 -->
-SQL Server 迁移分三步：建库、导表结构、校验行数。
-<!-- /fact -->
-```
-
-数值用 metric 标签（`value` 只写数字，单位单独写）：
-
-```
-<!-- metric topic=运行参数 name=调度器轮询间隔 value=20 unit=s method=原文直读 -->
-调度器每 20 秒轮询一次。
-<!-- /metric -->
-```
-
-写完这一篇**立刻投影**：`python "{tool}" db sync "{root}" --lib "{lib.name}"`
-- 幂等：已经投影过的块自动跳过，重复跑不会重复插、也不会误加证据。
-- 块内正文就是原文，D8 天然满足；**块外内容不投影**——宁可漏，不编。
-- 交付前 `db check` 会报 `G-16 有标记块还没投影`；看到它就说明你写了文档却忘了 sync。
-
-【回写入口（你可以自己判断时机，但只有这三种时候才写）】
-1. **你自己往 MD 里新写了结论** → 用标记块包住 + `db sync`（上一节，首选）；
-   原文早就在、只是没投影（比如接手别人的库）→ 批量写：
-   `python "{tool}" db batch "{root}" --lib "{lib.name}" --file <清单.tsv>`
-   （清单列：`topic / statement / source / anchor / claim_type / trust`；先 `--dry-run` 过一遍，D8 不过的不许绕过）
-2. 同一条结论又被**独立验证**了一次 → 证据 +1，不新增行：
-   `python "{tool}" db touch "{root}" --lib "{lib.name}" --id <fact编号>`
-3. 问了但库里确实没有 → 把**欠账**记下来（不是答案）：
-   `python "{tool}" db gap "{root}" --lib "{lib.name}" --q "<当时的问题>" --why "<缺什么>"`
-
-【写库红线（碰一条就算破坏证据链）】
-- 一次最多 12 条；批量有失败就整批先不交，改好再交，不许"先写进库再说"。
-- 不许改 `statement`。口径变了就新写一条 + `db supersede --old <旧> --new <新>` 宣告旧条作废。
-- 不许删条目。要作废只能 supersede，历史必须留着。
-- 每条必须带 `source` + `anchor`，且逐字命中原文（D8）；MD 里没有的话，先写进 MD 再投影，不许反过来。
-
-【写库与验收】
-- 写库只能 `python pool.py db add ...`（直接连 sqlite3 写库违规）；`statement` 抄错一个标点就写不进去，这是故意的。
-- 每条结论必须带出处（`文件#节号`）：数据库只给指针，原文才是证据。
-- 交付前必跑 `python pool.py db check "{root}" --lib "{lib.name}"`；**不合格不许报"完成"**，需补正 24h 内补齐。
-- 标准不适用时只能申请豁免（`【豁免申请】EX-日期-序号` + 用户书面确认），不得自行跳过。
-
 【本库特别注意】
 {notes_s}
 
-【回答格式（硬性，形式即验证）】
-- 结论一句话在前，后面紧跟（出处：文件#节号）；能给出处就是查证过，给不出就是没查。
-- 数值写"值 + 单位 +（出处）"，不要把一整段原文贴上来当答案。
-- 查不到就写：命中层 + 查过的词 + 建议改查哪份文档。
-- 不许出现"通常来说""一般来说""根据我的理解""可能是"来代替出处。
-
-【工作方式】
-- 每个动作完成后报告：做了什么 / 结果数字 / 出处文件 / 下一步建议。
-- 不确定就说"待查证 + 应查哪份文档"，不猜。
-- 对外动作（发消息、发布、通知他人）先问用户再执行。
+【{'门禁：必读外链与访问码流程' if gate else f'核心规则细则（内嵌《AI核心规则_一页纸》{core_ver}，生成时同步，勿手改本段）'}】
+{core_s}
 '''
 
 
@@ -321,7 +284,7 @@ def build_doc(root: Path, lib: Path, notes: list[str], desc: str = '', order: li
 > **这份文件是给 AI 看的，不是给人看的。** 人类接手请读同目录 `00-5_接手快速上手指南.md`。
 > **用法**：把下面「提示词正文」整段复制，发给任何 AI（Claude / GPT / 豆包 / 本地 Agent），它就知道自己该在哪个库、按什么规矩干活。
 > **所属池**：`{root}`{f' ｜ **版本**：{ver}' if ver else ''}
-> **生成**：{time.strftime('%Y-%m-%d %H:%M')} by `pool.py aientry`；路径与文件清单每次运行自动刷新，「本库特别注意」段落沿用已有内容，可手工补充（下一次刷新会保留）。
+> **核心规则版本**：{_core_rules(root, Path(__file__).resolve().parent.parent / 'pool.py', lib.name)[1]} ｜ **生成**：{time.strftime('%Y-%m-%d %H:%M')} by `pool.py aientry`；路径与文件清单每次运行自动刷新，「本库特别注意」段落沿用已有内容，可手工补充（下一次刷新会保留）。
 
 ---
 

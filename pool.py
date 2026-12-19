@@ -14,6 +14,13 @@
   python pool.py db init|add|query|check|export <池目录> --lib 库名
                                                     每库微型数据库（MD 的切片索引 + 流水）
   python pool.py kit-snapshot <池目录>              把当前池的机制区固化为模板包
+  python pool.py db check <池目录> --all            全池逐库核查（汇总合格/需补正/不合格）
+  python pool.py finish <池目录> --lib 库名 --title 标题 --summary 摘要 [--ai 名称]
+                                                    交付收口：sync投影→留痕→event→db check→断链→git提交→交付凭证
+  python pool.py sample <池目录> [--lib 库名] [--n 5]   语义抽检单（第三道闸）
+  python pool.py stale  <池目录> [--days 30]          过期/漂移扫描
+  python pool.py impact <池目录> --anchor 关键词        锚点影响面（改前预搜/改后查残留）
+  python pool.py stats  <池目录> [--write]             全池自动统计（刷新 README 标记块）
 """
 from __future__ import annotations
 
@@ -21,6 +28,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import re
 import sqlite3
 import sys
@@ -588,8 +596,11 @@ def cmd_db(args):
         print('  口径：MD 是正文，DB 只是可从正文逐字摘出的原子条目；_db 是数据，不可删。')
         return 0
 
+    if sub == 'check' and args.all and not libs:
+        libs = [d.name for d in sorted(root.iterdir())
+                if d.is_dir() and not d.name.startswith(('_', '.'))]
     if not libs:
-        print('✗ 需要 --lib 库名')
+        print('✗ 需要 --lib 库名（check 可用 --all 全池）')
         return 2
     lib = libs[0]
 
@@ -637,10 +648,10 @@ def cmd_db(args):
         cnt = r['counts']
         print(f'\n【开工自检 · {lib}】')
         if not r['db_exist']:
-            print(f'库：{r["root"]}　｜　体量：{r["docs"]} 篇 MD / {r["chars"]:,} 字符　｜　DB：**尚未建立**')
+            print(f'库：{r["root"]}　｜　体量：{r["docs"]} 篇 MD / {r["chars"]:,} 字节　｜　DB：**尚未建立**')
             print('→ 这个库还没迁数据。先说"库未迁移"，不要当成"项目没做"。')
             return 0
-        print(f'库：{r["root"]}　｜　体量：{r["docs"]} 篇 MD / {r["chars"]:,} 字符　｜　'
+        print(f'库：{r["root"]}　｜　体量：{r["docs"]} 篇 MD / {r["chars"]:,} 字节　｜　'
               f'DB：fact {cnt.get("fact", 0)} / metric {cnt.get("metric", 0)} / '
               f'alias {cnt.get("alias", 0)} / todo {cnt.get("todo", 0)}')
         if cnt.get('fact', 0) == 0 and cnt.get('metric', 0) == 0:
@@ -759,6 +770,7 @@ def cmd_db(args):
     if sub == 'check':
         print(f'\n每库数据库核查  池：{root}')
         bad = 0
+        verdicts = {}
         for l in libs:
             r = dbmod.check_lib(args.pool, l, day=args.day or None)
             c = r['counts']
@@ -774,7 +786,10 @@ def cmd_db(args):
             for cid, level, msg in r['items']:
                 print(f'   [{level}] {cid}  {msg}')
             bad += 1 if r['verdict'] == '不合格' else 0
-        print('\n判定口径：不合格 → 禁止报完成；需补正 → 24h 内补齐；合格 → 可报完成。')
+            verdicts[r['verdict']] = verdicts.get(r['verdict'], 0) + 1
+        print('\n汇总：' + ' ｜ '.join(f'{k} {v} 库' for k, v in verdicts.items())
+              + f'（共 {len(libs)} 库）')
+        print('判定口径：不合格 → 禁止报完成；需补正 → 24h 内补齐；合格 → 可报完成。')
         return 1 if bad else 0
 
     if sub == 'index':
@@ -803,6 +818,22 @@ def cmd_db(args):
             return 2
         r = dbmod.supersede(args.pool, lib, args.old, args.new, args.note)
         print(f'✓ fact#{r["old"]} 已置「已推翻」，superseded_by → fact#{r["new"]}')
+        return 0
+
+    if sub == 'metric-supersede':
+        if args.old is None or args.new is None:
+            print('✗ 需要 --old 旧metric id --new 新metric id')
+            return 2
+        r = dbmod.metric_supersede(args.pool, lib, args.old, args.new, args.note)
+        print(f'✓ metric#{r["old"]} 已置「已推翻」，superseded_by → metric#{r["new"]}')
+        return 0
+
+    if sub == 'resolve':
+        if args.id is None:
+            print('✗ 需要 --id contradiction 编号')
+            return 2
+        r = dbmod.resolve_contradiction(args.pool, lib, args.id, args.note, args.arbiter)
+        print(f'✓ contradiction#{r["id"]} 已裁决关闭（{r["resolved_at"]}）')
         return 0
 
     print(f'✗ 不认识的子命令：{sub}')
@@ -845,6 +876,553 @@ def cmd_log(args):
         ledger.write_text(s, encoding='utf-8')
         print(f'台账已记一行：{ledger}')
     return 0
+
+
+
+# ── P1 工具包（2026-12-19）：sample / stale / impact / stats ──────────────
+
+def _lib_names(root: Path) -> list[str]:
+    return [d.name for d in sorted(root.iterdir())
+            if d.is_dir() and not d.name.startswith(('_', '.'))]
+
+
+def _db_query(root: Path, lib: str, sql: str, params=()) -> list[dict]:
+    dbp = root / lib / '_db' / f'{lib}.db'
+    if not dbp.exists():
+        return []
+    c = sqlite3.connect(f'file:{dbp}?mode=ro', uri=True)
+    c.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in c.execute(sql, params).fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        c.close()
+
+
+def cmd_sample(args):
+    """语义抽检：随机抽 fact 生成抽检单，供人回原文核对（回写标准第三道闸）。"""
+    import hashlib
+    import random
+    root = Path(args.pool)
+    libs = [args.lib] if args.lib else _lib_names(root)
+    today = time.strftime('%Y-%m-%d')
+    seed = args.seed or today
+    rows = []
+    for lib in libs:
+        for r in _db_query(root, lib,
+                           "SELECT id,topic,statement,claim_type,trust_tier,source_path,anchor,evidence_count "
+                           "FROM fact WHERE status='有效'"):
+            r['lib'] = lib
+            rows.append(r)
+    if not rows:
+        print('✗ 没有可抽检的 fact')
+        return 2
+    rng = random.Random(int(hashlib.sha256((seed + '|' + ','.join(libs)).encode()).hexdigest()[:12], 16))
+    picked = rng.sample(rows, min(args.n, len(rows)))
+    out_dir = root / '_AI助手信息' / '抽检'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f'{today}_抽检单.md'
+    md = [f'# 语义抽检单 · {today}', '',
+          f'- 范围：{", ".join(libs)}（有效 fact 共 {len(rows)} 条，抽 {len(picked)} 条，种子 {seed}）',
+          '- 核法：逐条打开出处文件，核对原句语义是否与 statement 一致、类型/信任层是否标对。',
+          '- 勾选：正确打 [x] 正确；错误打 [x] 错误并写明问题，错误条目须登记更正或 supersede。', '']
+    for i, r in enumerate(picked, 1):
+        md += [f'## {i}. [{r["lib"]}] fact#{r["id"]} · {r["topic"] or ""}',
+               f'- statement：{r["statement"]}',
+               f'- 类型/信任：{r["claim_type"] or "?"} / {r["trust_tier"] or "?"}；证据计数 {r["evidence_count"]}',
+               f'- 出处：{r["lib"]}/{r["source_path"] or "?"}' + (f'（锚点 {r["anchor"]}）' if r['anchor'] else ''),
+               '- [ ] 正确  [ ] 错误：', '']
+    md += ['## 结论', '', f'- 正确 __ / {len(picked)}；错误 __ 条，错误率 __%',
+           '- 抽检人：____  日期：____', '']
+    out.write_text('\n'.join(md), encoding='utf-8')
+    print(f'抽检单已生成：{out}（{len(picked)} 条，种子 {seed}，同日重跑结果一致）')
+    for i, r in enumerate(picked, 1):
+        print(f'  {i}. [{r["lib"]}] fact#{r["id"]} {str(r["statement"])[:60]}')
+    return 0
+
+
+def cmd_stale(args):
+    """过期/漂移扫描：核对超期、预测到期、todo 超龄、长期无 event、源文件新于文档。"""
+    import datetime
+    root = Path(args.pool)
+    today = datetime.date.today()
+    limit = args.days
+    items = []
+
+    def age_days(datestr):
+        try:
+            return (today - datetime.date.fromisoformat(str(datestr)[:10])).days
+        except Exception:
+            return None
+
+    # 根 README 最后核对
+    readme = root / 'README.md'
+    if readme.exists():
+        m = re.search(r'最后核对[^0-9]*(\d{4}-\d{2}-\d{2})', readme.read_text(encoding='utf-8', errors='replace'))
+        if m:
+            a = age_days(m.group(1))
+            if a is not None and a > limit:
+                items.append(f'[README] 根 README 最后核对 {m.group(1)}，已 {a} 天（阈值 {limit}）')
+    for lib in _lib_names(root):
+        libdir = root / lib
+        # 库 README 核对日期
+        lreadme = libdir / 'README.md'
+        if lreadme.exists():
+            m = re.search(r'(?:最后核对|最后验证|核对日期)[^0-9]*(\d{4}-\d{2}-\d{2})',
+                          lreadme.read_text(encoding='utf-8', errors='replace'))
+            if m:
+                a = age_days(m.group(1))
+                if a is not None and a > limit:
+                    items.append(f'[{lib}] 库 README 最后核对 {m.group(1)}，已 {a} 天')
+        # 预测到期仍有效
+        for r in _db_query(root, lib,
+                           "SELECT id,topic,target_date FROM fact WHERE claim_type='预测' "
+                           "AND status='有效' AND target_date IS NOT NULL AND target_date<>''"):
+            a = age_days(r['target_date'])
+            if a is not None and a > 0:
+                items.append(f'[{lib}] 预测 fact#{r["id"]}（{r["topic"]}）到期 {r["target_date"]}，已过 {a} 天仍为有效')
+        # todo 超龄未关闭
+        for r in _db_query(root, lib,
+                           "SELECT id,code,statement,created_at,status FROM todo "
+                           "WHERE status NOT IN ('已完成','已关闭','完成','关闭')"):
+            a = age_days(r['created_at'])
+            if a is not None and a > limit:
+                items.append(f'[{lib}] todo#{r["id"]} {r["code"] or ""} 已 {a} 天未关闭：{str(r["statement"])[:50]}')
+        # 长期无 event
+        ev = _db_query(root, lib, 'SELECT MAX(day) AS d FROM event')
+        if ev and ev[0]['d']:
+            a = age_days(ev[0]['d'])
+            if a is not None and a > limit:
+                items.append(f'[{lib}] 最近 event {ev[0]["d"]}，已 {a} 天无流水')
+        elif ev:
+            items.append(f'[{lib}] event 为空，库可能从未真正运转')
+        # 原始资料新于库 README（源更新了、文档没跟上）
+        raw = libdir / '10_原始资料'
+        if raw.exists() and lreadme.exists():
+            newest = max((p.stat().st_mtime for p in raw.rglob('*') if p.is_file()), default=0)
+            if newest > lreadme.stat().st_mtime + 86400:
+                nd = time.strftime('%Y-%m-%d', time.localtime(newest))
+                items.append(f'[{lib}] 10_原始资料最新文件 {nd}，新于库 README，文档可能未同步')
+    print(f'\n过期/漂移扫描  池：{root}  阈值 {limit} 天  命中 {len(items)} 项')
+    for it in items:
+        print('  · ' + it)
+    if not items:
+        print('  全部在保鲜期内')
+    return 1 if items else 0
+
+
+
+def cmd_impact(args):
+    """锚点影响面：改动前列出所有记载该锚点的文档与 DB 条目；改完再跑查旧值残留。"""
+    root = Path(args.pool)
+    anchor = args.anchor
+    libs = [args.lib] if args.lib else None
+    print(f'\n锚点影响面  锚点：{anchor}  范围：{args.lib or "全池"}')
+    doc_hits = 0
+    for f in sorted(root.rglob('*.md')):
+        rel = f.relative_to(root)
+        if any(part in ('_db', '.git') for part in rel.parts):
+            continue
+        if libs and rel.parts[0] != libs[0]:
+            continue
+        try:
+            lines = f.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        hits = [(i + 1, ln.strip()) for i, ln in enumerate(lines) if anchor in ln]
+        if hits:
+            doc_hits += len(hits)
+            print(f'  {rel.as_posix()}（{len(hits)} 处）')
+            for no, ln in hits[:8]:
+                print(f'    L{no}: {ln[:120]}')
+            if len(hits) > 8:
+                print(f'    …另 {len(hits) - 8} 处')
+    db_hits = 0
+    for lib in (libs or _lib_names(root)):
+        for table, cols in [('fact', 'id,topic,statement,status'),
+                            ('todo', 'id,code,statement,status'),
+                            ('event', 'id,summary,day')]:
+            text_col = 'summary' if table == 'event' else 'statement'
+            for r in _db_query(root, lib,
+                               f'SELECT {cols} FROM {table} WHERE {text_col} LIKE ? OR '
+                               + ('topic LIKE ?' if table == 'fact' else '1=0'),
+                               (f'%{anchor}%', f'%{anchor}%') if table == 'fact' else (f'%{anchor}%',)):
+                db_hits += 1
+                print(f'  [DB {lib}.{table}#{r["id"]}] {str(r.get(text_col) or "")[:100]}')
+    print(f'合计：文档 {doc_hits} 处，DB {db_hits} 条。改动后重跑本命令，旧值应为 0 处（历史更正注除外）。')
+    return 0
+
+
+STATS_START = '<!-- pool-stats:start 工具自动生成，勿手改 -->'
+STATS_END = '<!-- pool-stats:end -->'
+
+
+def _stats_block(root: Path) -> str:
+    libs = _lib_names(root)
+    chk = check_pool(root)
+    totals = {'fact': 0, 'metric': 0, 'todo': 0, 'event': 0}
+    verdicts = {}
+    for lib in libs:
+        for t in totals:
+            rows = _db_query(root, lib, f'SELECT COUNT(*) AS n FROM {t}')
+            totals[t] += rows[0]['n'] if rows else 0
+        v = dbmod.check_lib(str(root), lib)['verdict']
+        verdicts[v] = verdicts.get(v, 0) + 1
+    files = [f for f in root.rglob('*') if f.is_file() and '.git' not in f.parts]
+    md = [f for f in files if f.suffix.lower() == '.md']
+    size_mb = sum(f.stat().st_size for f in files) / 1048576
+    now = time.strftime('%Y-%m-%d %H:%M')
+    grades = ' ｜ '.join(f'{k} {v} 库' for k, v in chk['grades'].items())
+    dbv = ' ｜ '.join(f'{k} {v} 库' for k, v in verdicts.items())
+    return '\n'.join([
+        STATS_START,
+        f'> **自动统计**（{now} 由 `pool.py stats` 生成，勿手改）：{len(libs)} 个项目库，'
+        f'结构评级 {grades}，平均 {chk["avg_score"]} 分；db check {dbv}；'
+        f'fact {totals["fact"]} / metric {totals["metric"]} / todo {totals["todo"]} / event {totals["event"]}；'
+        f'全池 {len(files)} 个文件、{len(md)} 篇 Markdown、约 {size_mb:.1f} MB（不含 .git）。',
+        STATS_END,
+    ])
+
+
+def _refresh_readme_stats(root: Path) -> bool:
+    readme = root / 'README.md'
+    if not readme.exists():
+        return False
+    s = readme.read_text(encoding='utf-8')
+    block = _stats_block(root)
+    if STATS_START in s and STATS_END in s:
+        s = re.sub(re.escape(STATS_START) + r'.*?' + re.escape(STATS_END), block, s, flags=re.S)
+    else:
+        lines = s.splitlines()
+        insert_at = next((i for i, ln in enumerate(lines) if ln.strip() == '---'), min(10, len(lines)))
+        lines.insert(insert_at, block)
+        s = '\n'.join(lines) + '\n'
+    readme.write_text(s, encoding='utf-8', newline='\n')
+    return True
+
+
+def cmd_stats(args):
+    root = Path(args.pool)
+    if args.write:
+        ok = _refresh_readme_stats(root)
+        print('README 自动统计已刷新' if ok else '✗ 根 README 不存在')
+        return 0 if ok else 2
+    print(_stats_block(root))
+    return 0
+
+
+
+def _git_lines(root, *a):
+    r = subprocess.run(['git', '-c', f'safe.directory={root.as_posix()}', '-C', str(root), *a],
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
+    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+# ── 门禁：强制先读必读外链（访问码/结果码配对，2026-12-19 SOP 试点）──
+def _gate_manifest(root):
+    f = root / '_AI助手信息' / '规范' / '门禁清单.json'
+    if not f.exists():
+        return {'gated_libs': [], 'docs': [], 'probes': 3, 'expiry_hours': 4, 'max_attempts': 3}
+    try:
+        return json.loads(f.read_text(encoding='utf-8'))
+    except Exception:
+        return {'gated_libs': [], 'docs': [], 'probes': 3, 'expiry_hours': 4, 'max_attempts': 3}
+
+
+def _gate_norm(t):
+    t = re.sub(r'[*`>]', '', t or '')
+    t = re.sub(r'^[-\d.、\s]+', '', t.strip())
+    return re.sub(r'\s+', '', t)
+
+
+def _gate_hash(t):
+    import hashlib
+    return hashlib.sha256(_gate_norm(t).encode('utf-8')).hexdigest()
+
+
+def cmd_gate(args):
+    """发访问码：从必读外链随机抽探针，AI 读完文档答对探针，begin 校验后发结果码。"""
+    import random, secrets
+    root = Path(args.pool)
+    man = _gate_manifest(root)
+    docs = man.get('docs') or []
+    if not docs:
+        print('门禁清单无必读文档（_AI助手信息/规范/门禁清单.json），无需门禁。')
+        return 1
+    cands = []
+    for d in docs:
+        f = root / d['path']
+        if not f.exists():
+            print(f'必读文档缺失：{d["path"]}')
+            return 1
+        section = '（开头）'
+        for ln in f.read_text(encoding='utf-8').splitlines():
+            t = ln.strip()
+            if t.startswith('#'):
+                section = t.lstrip('#').strip()
+                continue
+            mb = re.match(r'^\*\*([^*。"/]{2,12})\*\*[：:]', t)
+            if mb:
+                section = mb.group(1)
+            clean = _gate_norm(t)
+            if len(clean) >= 25 and not t.startswith(('|', '>', '```')) and '{' not in t:
+                cands.append({'doc': d['label'], 'path': d['path'], 'section': section,
+                              'prefix': clean[:10], 'hash': _gate_hash(t), '_clean': clean})
+    # 探针前缀必须在所属文档内唯一，否则答题者无法定位（命令手册里 python"<工具 开头行很多）
+    uniq = []
+    for c in cands:
+        same = [x for x in cands if x['path'] == c['path']]
+        for n in (10, 16, 24, 36):
+            pref = c['_clean'][:n]
+            if sum(1 for x in same if x['_clean'].startswith(pref)) == 1:
+                c['prefix'] = pref
+                uniq.append(c)
+                break
+    cands = uniq
+    for c in cands:
+        c.pop('_clean', None)
+    if len(cands) < 1:
+        print('必读文档里抽不到探针行。')
+        return 1
+    random.shuffle(cands)
+    probes, seen_sec = [], set()
+    for c in cands:
+        if c['section'] in seen_sec:
+            continue
+        probes.append(c); seen_sec.add(c['section'])
+        if len(probes) >= int(man.get('probes', 3)):
+            break
+    for c in cands:
+        if len(probes) >= int(man.get('probes', 3)):
+            break
+        if c not in probes:
+            probes.append(c)
+    gate_dir = root / '_AI助手信息' / '门禁'
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    while True:
+        code = 'G-' + secrets.token_hex(3).upper()
+        if not (gate_dir / f'{code}.json').exists():
+            break
+    now = time.time()
+    rec = {'code': code, 'lib': args.lib, 'ai': args.ai or 'AI',
+           'issued_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now)),
+           'expires_at': time.strftime('%Y-%m-%d %H:%M:%S',
+                                       time.localtime(now + float(man.get('expiry_hours', 4)) * 3600)),
+           'used': False, 'attempts': 0, 'result_code': '', 'probes': probes}
+    (gate_dir / f'{code}.json').write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f'访问码：{code}（库 {args.lib}，执行 {rec["ai"]}，{rec["expires_at"]} 前有效，一次性）')
+    print('先读完必读外链：')
+    for d in docs:
+        print(f'  - {root / d["path"]}')
+    print('探针（逐字抄出整行，标点照抄）：')
+    for i, pr in enumerate(probes, 1):
+        print(f'  {i}. 《{pr["doc"]}》「{pr["section"]}」一节中，以「{pr["prefix"]}」开头的那一行')
+    ans = ' '.join(f'--answer "第{i}题原句"' for i in range(1, len(probes) + 1))
+    print('读完后把答案交给 begin 校验配对（对上才登记会话并发结果码）：')
+    print(f'  python pool.py begin "{root}" --lib {args.lib} --ai {rec["ai"]} --task "任务" --tier 小改 --gate {code} {ans}')
+    return 0
+
+
+def _gate_verify(root, lib, ai, code, answers):
+    """校验访问码+探针答案；成功返回 (result_code, '')，失败返回 ('', 原因)。"""
+    import secrets
+    man = _gate_manifest(root)
+    f = root / '_AI助手信息' / '门禁' / f'{code}.json'
+    if not code or not f.exists():
+        return '', '访问码不存在，先跑 pool.py gate 领码并读必读外链'
+    rec = json.loads(f.read_text(encoding='utf-8'))
+    if rec.get('used'):
+        return '', f'访问码 {code} 已用过（一次性），重新领码'
+    if rec.get('lib') != lib or rec.get('ai') != ai:
+        return '', f'访问码绑定的是 {rec.get("lib")}/{rec.get("ai")}，与本次 {lib}/{ai} 不符'
+    if time.strftime('%Y-%m-%d %H:%M:%S') > rec.get('expires_at', ''):
+        return '', f'访问码 {code} 已过期（{rec.get("expires_at")}），重新领码'
+    if rec.get('attempts', 0) >= int(man.get('max_attempts', 3)):
+        return '', f'访问码 {code} 答错次数超限，已作废，重新领码'
+    probes = rec.get('probes') or []
+    if len(answers or []) != len(probes) or any(
+            _gate_hash(a) != pr['hash'] for a, pr in zip(answers, probes)):
+        rec['attempts'] = rec.get('attempts', 0) + 1
+        f.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
+        return '', f'探针答案不对（第 {rec["attempts"]} 次失败，上限 {man.get("max_attempts", 3)}）：回去把必读外链读完再答'
+    rec['used'] = True
+    rec['result_code'] = 'R-' + secrets.token_hex(3).upper()
+    rec['verified_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    f.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
+    return rec['result_code'], ''
+
+def cmd_begin(args):
+    """会话登记：开工前记录基线（git HEAD/未提交文件/库条数），finish 时比对并关闭。"""
+    root = Path(args.pool)
+    ai = args.ai or 'AI'
+    man = _gate_manifest(root)
+    gate_info = None
+    if args.lib in (man.get('gated_libs') or []) and args.tier != '只读':
+        result_code, err = _gate_verify(root, args.lib, ai, getattr(args, 'gate', ''), getattr(args, 'answer', []))
+        if err:
+            print(f'✗ 门禁未过：{err}')
+            print(f'  本库已启用门禁：先跑 python pool.py gate "{root}" --lib {args.lib} --ai {ai} 领访问码，读完必读外链再 begin。')
+            return 1
+        gate_info = {'access_code': args.gate, 'result_code': result_code}
+        print(f'✓ 门禁配对通过：访问码 {args.gate} → 结果码 {result_code}（finish 时再验配对）')
+    sess_dir = root / '_AI助手信息' / '会话'
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    head = _git_lines(root, 'rev-parse', '--short', 'HEAD')
+    dirty = _git_lines(root, 'status', '--porcelain')
+    counts = {}
+    dbs = list((root / args.lib / '_db').glob('*.db'))
+    if dbs:
+        import sqlite3
+        con = sqlite3.connect(f'file:{dbs[0]}?mode=ro', uri=True)
+        for t in ('fact', 'event', 'todo'):
+            try:
+                counts[t] = con.execute(f'select count(*) from {t}').fetchone()[0]
+            except Exception:
+                counts[t] = None
+        con.close()
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    sess = {'lib': args.lib, 'ai': ai, 'task': args.task, 'tier': args.tier,
+            'started_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'status': 'open',
+            'git_head': head[0] if head else '', 'dirty_baseline': dirty, 'counts': counts,
+            'gate': gate_info}
+    f = sess_dir / f'{stamp}_{args.lib}_{ai}.json'
+    f.write_text(json.dumps(sess, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f'✓ 会话已登记：{f.name}')
+    print(f'  库 {args.lib} 执行 {ai} 分级 {args.tier} 基线 HEAD {sess["git_head"]} 未提交 {len(dirty)} 处 条数 {counts}')
+    print('  收口时跑 finish 将自动比对基线并关闭本会话。')
+    return 0
+
+
+def _close_session(root, lib, ai):
+    """finish 时找同库同执行者最新 open 会话，关闭并返回比对摘要；无登记返回提示。"""
+    sess_dir = root / '_AI助手信息' / '会话'
+    if not sess_dir.exists():
+        return '无会话登记（未跑 begin）', False
+    cands = []
+    for f in sess_dir.glob('*.json'):
+        try:
+            d = json.loads(f.read_text(encoding='utf-8'))
+        except Exception:
+            continue
+        if d.get('status') == 'open' and d.get('lib') == lib and d.get('ai') == ai:
+            cands.append((f, d))
+    if not cands:
+        return '无会话登记（未跑 begin）', False
+    f, d = sorted(cands)[-1]
+    man = _gate_manifest(root)
+    gate_note, gate_ok = '', True
+    g = d.get('gate')
+    if lib in (man.get('gated_libs') or []) and d.get('tier') != '只读':
+        if not g:
+            gate_note, gate_ok = ' 门禁缺失（会话无访问码/结果码配对）', False
+        else:
+            gf = root / '_AI助手信息' / '门禁' / f"{g.get('access_code', '')}.json"
+            rec = json.loads(gf.read_text(encoding='utf-8')) if gf.exists() else {}
+            if rec.get('used') and rec.get('result_code') == g.get('result_code'):
+                gate_note = f" 门禁配对✓ {g['access_code']}→{g['result_code']}"
+            else:
+                gate_note, gate_ok = ' 门禁配对✗（结果码与访问码对不上）', False
+    now_dirty = _git_lines(root, 'status', '--porcelain')
+    base = set(d.get('dirty_baseline') or [])
+    new_changes = [ln for ln in now_dirty if ln not in base]
+    d['status'] = 'closed'
+    d['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    d['changed_vs_baseline'] = new_changes
+    f.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
+    return f'{f.name} 基线后新增变更 {len(new_changes)} 处（登记分级 {d.get("tier", "?")}）{gate_note}', gate_ok
+
+
+def cmd_finish(args):
+    """交付收口一条命令：sync 投影 → 留痕 → event → db check → 断链 → git 提交 → 交付凭证。
+
+    目的：把回写标准的收口动作从「靠 AI 自觉逐项做」变成一条命令自动做完，
+    并输出可核对的凭证。check 不合格仍会留痕和提交（历史不抹除），但退出码为 1，
+    凭证里明确标注，禁止据此报「完成」。
+    """
+    root = Path(args.pool)
+    lib = args.lib
+    ai = args.ai or 'AI'
+    today = time.strftime('%Y-%m-%d')
+    print(f'\n交付收口 finish  池：{root}  库：{lib}  执行：{ai}')
+
+    # 1) 标记块投影（幂等）
+    r = dbmod.sync(args.pool, lib, actor=ai)
+    sync_fail = len(r.get('fail') or [])
+    print(f"  [1/6] sync 投影：标记块 {r.get('total', 0)}，新写 {len(r.get('ok') or [])}，"
+          f"跳过 {len(r.get('skip') or [])}，失败 {sync_fail}")
+
+    # 2) 留痕 + 台账
+    log_args = argparse.Namespace(pool=args.pool, title=args.title, body=args.summary,
+                                  lib=lib, result='finish 收口，核查结果见交付凭证',
+                                  has_secret=False)
+    cmd_log(log_args)
+    print('  [2/6] 留痕与台账已记')
+
+    # 3) event 流水（真实工作才有 event；本命令即工作收口）
+    ev = dbmod.add(args.pool, lib, 'event', summary=f'{args.title}：{args.summary}',
+                   source=f'_AI助手信息/工作留痕/{today}.md', actor=ai)
+    print(f"  [3/6] event#{ev['id']} 已写入")
+
+    # 4) db check 本库
+    chk = dbmod.check_lib(args.pool, lib)
+    verdict = chk['verdict']
+    print(f'  [4/6] db check {lib}：{verdict}')
+    for cid, level, msg in chk['items']:
+        print(f'        [{level}] {cid}  {msg}')
+
+    # 5) 全池断链
+    bad_links = [b for b in check_links(args.pool) if b['kind'] != 'soft']
+    print(f'  [5/6] 断链检查：硬断链 {len(bad_links)} 处')
+    for b in bad_links[:20]:
+        print(f'        [{b["kind"]}] {b["file"]}  →  {b["target"]}')
+
+    # 5.5) 导出 CSV 副本 + 刷新 README 自动统计（保证 git 里的是最新）
+    try:
+        exp = dbmod.export_lib(args.pool, lib)
+        print(f"       CSV 导出：{exp['rows']} 行 → {exp['out']}")
+    except Exception as e:  # noqa: BLE001
+        print(f'       CSV 导出失败：{e}')
+    if _refresh_readme_stats(root):
+        print('       README 自动统计已刷新')
+
+    sess_note, sess_ok = _close_session(root, lib, ai)
+    print(f'       会话：{sess_note}')
+
+    # 6) git 提交（池已入 git 时）
+    commit = '（池未入 git，跳过）'
+    if (root / '.git').exists() and not args.no_commit:
+        def git(*a):
+            return subprocess.run(['git', '-c', f'safe.directory={root.as_posix()}',
+                                   '-C', str(root), *a],
+                                  capture_output=True, text=True, encoding='utf-8',
+                                  errors='replace')
+        git('add', '-A')
+        st = git('status', '--porcelain')
+        changed = [ln for ln in st.stdout.splitlines() if ln.strip()]
+        if changed:
+            msg = f'[{lib}] {args.title}（{ai}·finish，db check {verdict}）'
+            c = git('-c', f'user.name={ai}', '-c', 'user.email=ai@pool.local',
+                    'commit', '-m', msg)
+            h = git('rev-parse', '--short', 'HEAD')
+            commit = f'{h.stdout.strip()}（{len(changed)} 个文件变更）' if c.returncode == 0 \
+                else f'提交失败：{(c.stderr or c.stdout).strip()[:200]}'
+        else:
+            h = git('rev-parse', '--short', 'HEAD')
+            commit = f'{h.stdout.strip()}（无文件变更，未新建提交）'
+    print(f'  [6/6] git：{commit}')
+
+    ok = verdict != '不合格' and not bad_links and sync_fail == 0 and sess_ok
+    print('\n── 交付凭证 ─────────────────────────────')
+    print(f'  时间：{time.strftime("%Y-%m-%d %H:%M:%S")}  库：{lib}  执行：{ai}')
+    print(f'  标题：{args.title}')
+    print(f'  sync：新写 {len(r.get("ok") or [])} / 失败 {sync_fail}')
+    print(f'  db check：{verdict}  硬断链：{len(bad_links)}  git：{commit}')
+    print(f'  留痕：_AI助手信息/工作留痕/{today}.md  event#{ev["id"]}')
+    print(f'  会话：{sess_note}')
+    print(f'  结论：{"可报完成" if ok else "禁止报完成，先补正上列问题"}')
+    print('────────────────────────────────────────')
+    return 0 if ok else 1
 
 
 def main():
@@ -903,8 +1481,8 @@ def main():
     p.add_argument('pool')
     p.set_defaults(func=cmd_kit)
 
-    p = sub.add_parser('db', help='每库微型数据库：init|add|query|ask|brief|peek|check|index|export|sync|supersede|retopic')
-    p.add_argument('dbcmd', help='init / add / query / ask / brief / peek / check / index / export / sync / supersede / retopic')
+    p = sub.add_parser('db', help='每库微型数据库：init|add|query|ask|brief|peek|check|index|export|sync|supersede|retopic', epilog='例子（完整说明见池内 _AI助手信息/规范/pool命令手册.md，勿读源码）：\n  db brief <池> --lib SOP\n  db ask <池> --lib SOP --q "题库多少题"\n  db add <池> --lib SOP --table fact --topic 题库 --statement "MD里逐字原句" --from 出处文件.md --anchor 节号 --claim-type 事实 --trust T1\n  db supersede <池> --lib SOP --old 160 --new 194 --note 原因\n  db check <池> --lib SOP   /   db check <池> --all', formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('dbcmd', help='init / add / query / ask / brief / peek / check / index / export / sync / supersede / metric-supersede / retopic / resolve')
     p.add_argument('pool')
     p.add_argument('--lib', default='', help='库名，逗号分隔（check 可多库）')
     p.add_argument('--all', action='store_true', help='init 时覆盖全部项目库')
@@ -979,7 +1557,7 @@ def main():
     p.add_argument('--all', action='store_true', help='连「仅写文件名」的软提示也列出来')
     p.set_defaults(func=cmd_links)
 
-    p = sub.add_parser('log', help='追加一行工作留痕，并在一致性台账记一行')
+    p = sub.add_parser('log', help='追加一行工作留痕，并在一致性台账记一行', epilog='例子：log <池> "标题" "做了什么" --lib SOP（标题正文是位置参数）', formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('pool')
     p.add_argument('title', help='条目标题，如「AI 入口刷新」')
     p.add_argument('body', help='做了什么（一句话）')
@@ -987,6 +1565,54 @@ def main():
     p.add_argument('--result', default='', help='结果/影响')
     p.add_argument('--has-secret', action='store_true', help='本条含凭证（写入前须已脱敏）')
     p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser('begin', help='会话登记：开工记录基线，finish 比对并关闭', epilog='例子：begin <池> --lib SOP --ai 名字 --task 任务 --tier 小改 --gate G-XXXXXX --answer 原句1 --answer 原句2 --answer 原句3', formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('pool')
+    p.add_argument('--lib', required=True, help='本次工作的项目库名')
+    p.add_argument('--ai', default='AI', help='执行者名称')
+    p.add_argument('--task', default='', help='任务一句话')
+    p.add_argument('--tier', default='小改', help='分级：只读/小改/大改')
+    p.add_argument('--gate', default='', help='门禁访问码（gate 命令发放）')
+    p.add_argument('--answer', action='append', default=[], help='探针答案原句，可重复')
+    p.set_defaults(func=cmd_begin)
+
+    p = sub.add_parser('gate', help='门禁：发一次性访问码+随机探针，强制先读必读外链', epilog='例子：gate <池> --lib SOP --ai 名字；读完必读外链答探针，再 begin --gate 访问码 --answer 原句...', formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('pool')
+    p.add_argument('--lib', required=True, help='本次工作的项目库名')
+    p.add_argument('--ai', default='AI', help='执行者名称')
+    p.set_defaults(func=cmd_gate)
+
+    p = sub.add_parser('finish', help='交付收口：sync→留痕→event→db check→断链→git提交→交付凭证', epilog='例子：finish <池> --lib SOP --title 标题 --summary "分级：小改；一句话" --ai 名字', formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('pool')
+    p.add_argument('--lib', required=True, help='本次交付涉及的项目库名')
+    p.add_argument('--title', required=True, help='交付标题')
+    p.add_argument('--summary', required=True, help='做了什么（一句话）')
+    p.add_argument('--ai', default='AI', help='执行者名称（写入留痕/event/git 作者）')
+    p.add_argument('--no-commit', action='store_true', help='只核查留痕，不做 git 提交')
+    p.set_defaults(func=cmd_finish)
+
+    p = sub.add_parser('sample', help='语义抽检：随机抽 fact 生成抽检单（第三道闸）')
+    p.add_argument('pool')
+    p.add_argument('--lib', default='', help='只抽某库；留空=全池')
+    p.add_argument('--n', type=int, default=5, help='抽几条（默认 5）')
+    p.add_argument('--seed', default='', help='随机种子（默认当天日期，同日重跑一致）')
+    p.set_defaults(func=cmd_sample)
+
+    p = sub.add_parser('stale', help='过期/漂移扫描：核对超期/预测到期/todo超龄/长期无event/源新于文档')
+    p.add_argument('pool')
+    p.add_argument('--days', type=int, default=30, help='保鲜阈值天数（默认 30）')
+    p.set_defaults(func=cmd_stale)
+
+    p = sub.add_parser('impact', help='锚点影响面：列出记载该锚点的全部文档与 DB 条目')
+    p.add_argument('pool')
+    p.add_argument('--anchor', required=True, help='关键词/编号/旧值')
+    p.add_argument('--lib', default='', help='只查某库；留空=全池')
+    p.set_defaults(func=cmd_impact)
+
+    p = sub.add_parser('stats', help='全池自动统计（--write 刷新根 README 标记块）')
+    p.add_argument('pool')
+    p.add_argument('--write', action='store_true', help='写入根 README 自动统计块')
+    p.set_defaults(func=cmd_stats)
 
     args = ap.parse_args()
     sys.exit(args.func(args))
