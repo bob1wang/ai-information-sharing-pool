@@ -47,33 +47,101 @@ def save_cfg(cfg: dict) -> None:
     (DATA / 'config.json').write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
+FP_WINDOW = 1.5   # 目录指纹最多每 1.5s 重算一次：一次刷新会连发 pool/check/timeline/todos，共用同一次指纹
+FP_SKIP = {'.git', 'node_modules', '__pycache__', '.venv'}   # _db 要纳入指纹：db add 后条数会变
+
+
+def dir_fingerprint(root: Path) -> int:
+    """目录指纹：只 stat 不读内容（Windows 下 scandir 自带 stat，约 0.25s / 千文件）。
+
+    文件新增/删除/改名/内容改动（mtime 或 size 变化）都会让指纹变化；池没动就直接复用上次扫描结果。
+    """
+    h = 1469598103934665603
+    stack = [str(root)]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name in FP_SKIP:
+                            continue
+                        h = ((h ^ hash(e.path)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+                        stack.append(e.path)
+                    elif e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        h = ((h ^ hash(e.path)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+                        h = ((h ^ (st.st_mtime_ns & 0xFFFFFFFFFFFFFFFF)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+                        h = ((h ^ st.st_size) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+                except OSError:
+                    continue
+    return h
+
+
 class Context:
     def __init__(self, root: str):
         self.root = Path(root).resolve()
         self.data = DATA
         self.data.mkdir(parents=True, exist_ok=True)
         self.searcher = Searcher(self.root, self.data / 'pool.db')
-        self._pool = None
-        self._pool_at = 0
+        self._cache = {}        # 指纹未变时，各接口直接从这里出
+        self._fp = None         # 现有缓存对应的目录指纹
+        self._fp_seen = 0.0     # 上次计算指纹的时间
+        self._fp_now = None
         self._lock = threading.Lock()
 
-    def pool(self, max_age=3.0):
+    def _ensure(self):
+        """必须在持锁状态下调用。指纹和缓存对不上就清缓存，让接口重新扫描。"""
         now = time.time()
-        if self._pool is None or now - self._pool_at > max_age:
-            with self._lock:
-                if self._pool is None or now - self._pool_at > max_age:
-                    self._pool = annotate_pool(scan_pool(self.root))
-                    self._pool_at = now
-        return self._pool
+        if self._fp_now is None or now - self._fp_seen > FP_WINDOW:
+            self._fp_now = dir_fingerprint(self.root)
+            self._fp_seen = now
+        if self._fp_now != self._fp:
+            self._cache.clear()
+            self._fp = self._fp_now
+
+    def _get(self, key: str, build):
+        with self._lock:
+            self._ensure()
+            if key not in self._cache:
+                self._cache[key] = build()
+            return self._cache[key]
+
+    def pool(self):
+        """池结构。pool 与 check 一起算：体检只跑一次，两个接口共用。"""
+        def build():
+            chk = check_pool(self.root)
+            self._cache['check'] = chk
+            return annotate_pool(scan_pool(self.root), chk)
+        return self._get('pool', build)
+
+    def check(self):
+        return self._get('check', lambda: check_pool(self.root))
+
+    def timeline(self):
+        return self._get('timeline', lambda: extract_timeline(self.root)[:300])
+
+    def todos(self):
+        return self._get('todos', lambda: extract_todos(self.root))
+
+    def decisions(self):
+        return self._get('decisions', lambda: extract_decisions(self.root))
 
     def invalidate(self):
-        self._pool = None
+        with self._lock:
+            self._cache.clear()
+            self._fp = None
+            self._fp_now = None
+            self._fp_seen = 0.0
 
     def switch(self, root: str) -> dict:
         self.root = Path(root).expanduser().resolve()
         self.searcher = Searcher(self.root, self.data / 'pool.db')
-        self._pool = None
-        self._pool_at = 0
+        self.invalidate()
         return self.searcher.build()
 
 
@@ -110,11 +178,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---------- 基础响应 ----------
-    def _send(self, code, body: bytes, ctype='application/json; charset=utf-8', extra=None):
+    def _send(self, code, body: bytes, ctype='application/json; charset=utf-8', extra=None,
+              cache='no-store'):
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', cache)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -165,13 +234,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/pool':
                 return self._json(self.ctx.pool())
             if path == '/api/check':
-                return self._json(check_pool(self.ctx.root))
+                return self._json(self.ctx.check())
             if path == '/api/timeline':
-                return self._json(extract_timeline(self.ctx.root)[:300])
+                return self._json(self.ctx.timeline())
             if path == '/api/todos':
-                return self._json(extract_todos(self.ctx.root))
+                return self._json(self.ctx.todos())
             if path == '/api/decisions':
-                return self._json(extract_decisions(self.ctx.root))
+                return self._json(self.ctx.decisions())
             if path == '/api/doc':
                 return self._doc(q.get('path', [''])[0])
             if path == '/api/search':
@@ -222,9 +291,18 @@ class Handler(BaseHTTPRequestHandler):
         if not p or not p.is_file():
             return self._err(404, 'static missing: ' + rel)
         ctype = mimetypes.guess_type(str(p))[0] or 'application/octet-stream'
-        if ctype.startswith('text/') or ctype in ('application/javascript',):
+        if ctype.startswith('text/') or ctype in ('application/javascript', 'image/svg+xml'):
             ctype += '; charset=utf-8'
-        self._send(200, p.read_bytes(), ctype)
+        # 静态资源走 ETag 协商缓存：文件没改就 304，刷新不再重下 css/js
+        st = p.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'no-cache')
+            self.end_headers()
+            return
+        self._send(200, p.read_bytes(), ctype, {'ETag': etag}, cache='no-cache')
 
     # ---------- 池内容 ----------
     def _doc(self, rel):
@@ -453,6 +531,8 @@ def serve(root: str, port: int = 8765, open_browser: bool = True):
     url = f'http://127.0.0.1:{port}/'
     print(f'[服务] 池：{root}')
     print(f'[服务] 打开：{url}   (Ctrl+C 停止)')
+    # 后台预热一次扫描：浏览器打开时第一次加载不用等全池扫描
+    threading.Thread(target=Handler.ctx.pool, daemon=True).start()
     if open_browser:
         try:
             import webbrowser

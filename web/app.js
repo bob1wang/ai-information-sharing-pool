@@ -143,28 +143,58 @@ function ring(score, size = 74, stroke = 8) {
 }
 
 /* ---------------- 启动 ---------------- */
+const CACHE_KEY = 'pool-snapshot-v1';
+function readLocal() {
+  try { const o = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); return o && o.pool && o.pool.libraries ? o : null; } catch (e) { return null; }
+}
+function saveLocal(pool, check) {
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify({ root: pool.root, pool, check, at: Date.now() })); } catch (e) {}
+}
+// pool 与 check 并行取，取到就回写本地快照
+async function fetchPool() {
+  const [p, c] = await Promise.all([api('api/pool'), api('api/check').catch(() => null)]);
+  S.pool = p; S.check = c; saveLocal(p, c);
+  return p;
+}
+function refreshView() {
+  const v = $('#view'); const top = v.scrollTop;
+  if (S.route.view !== 'doc') { render(); v.scrollTop = top; }
+  markNav();
+}
+
 async function boot() {
   const saved = localStorage.getItem('pool-theme');
   if (saved) document.documentElement.dataset.theme = saved;
   bindChrome();
-  try {
-    if (S.static) {
+  if (S.static) {
+    try {
       await loadScript('data/pool.js');
       await loadScript('data/index.js');
       S.pool = window.POOL;
       try { await loadScript('data/check.js'); S.check = window.CHECK; } catch (e0) {}
-    } else {
-      S.pool = await api('api/pool');
-      try { S.check = await api('api/check'); } catch (e2) {}
+    } catch (e) {
+      $('#view').innerHTML = `<div class="empty"><div class="big">读不到池数据</div><p>${esc(e.message)}</p></div>`;
+      return;
     }
-  } catch (e) {
-    $('#view').innerHTML = `<div class="empty"><div class="big">读不到池数据</div><p>${esc(e.message)}</p></div>`;
-    return;
+    S.ready = true; renderChrome();
+    window.addEventListener('hashchange', route);
+    route();
+  } else {
+    // 先用上次快照秒开，再并行拉最新数据；数据有变才重绘
+    const cached = readLocal();
+    if (cached) { S.pool = cached.pool; S.check = cached.check || null; S.ready = true; renderChrome(); window.addEventListener('hashchange', route); route(); }
+    let fresh;
+    try { fresh = await fetchPool(); }
+    catch (e) {
+      if (!cached) { $('#view').innerHTML = `<div class="empty"><div class="big">读不到池数据</div><p>${esc(e.message)}</p></div>`; return; }
+      toast('刷新失败，当前显示的是上次快照：' + e.message, 'err'); fresh = null;
+    }
+    if (fresh) {
+      const changed = !cached || JSON.stringify(cached.pool) !== JSON.stringify(S.pool) || JSON.stringify(cached.check || null) !== JSON.stringify(S.check);
+      if (!cached) { S.ready = true; renderChrome(); window.addEventListener('hashchange', route); route(); }
+      else if (changed) { renderChrome(); refreshView(); }
+    }
   }
-  S.ready = true;
-  renderChrome();
-  window.addEventListener('hashchange', route);
-  route();
   const op = new URLSearchParams(location.search).get('open');
   if (op && !S.static) setTimeout(() => {
     if (op === 'wizard') newPoolWizard();
@@ -180,8 +210,9 @@ async function boot() {
       try { await loadScript('data/timeline.js'); S.timeline = window.TIMELINE; $('#cntTl').textContent = (S.timeline || []).length; } catch (e) {}
       try { await loadScript('data/todos.js'); S.todos = window.TODOS; $('#cntTodo').textContent = (S.todos || []).length; } catch (e) {}
     } else {
-      try { const tl = await api('api/timeline'); S.timeline = tl; $('#cntTl').textContent = tl.length; } catch (e) {}
-      try { const td = await api('api/todos'); S.todos = td; $('#cntTodo').textContent = td.length; } catch (e) {}
+      const [tl, td] = await Promise.all([api('api/timeline').catch(() => null), api('api/todos').catch(() => null)]);
+      if (tl) { S.timeline = tl; $('#cntTl').textContent = tl.length; }
+      if (td) { S.todos = td; $('#cntTodo').textContent = td.length; }
     }
     if (S.check) $('#cntCheck').textContent = (S.check.libraries || []).length;
   }, 600);
@@ -857,7 +888,7 @@ async function renderSettings() {
     try {
       const r = await api('api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pool: $('#setPool').value.trim(), port: +$('#setPort').value || 8765 }) });
       toast(r.note || '已保存', 'ok');
-      if (r.changed_pool) { S.pool = await api('api/pool'); S.check = S.timeline = S.todos = null; renderChrome(); location.hash = '#/overview'; }
+      if (r.changed_pool) { await fetchPool(); S.timeline = S.todos = null; renderChrome(); location.hash = '#/overview'; }
     } catch (e) { toast('保存失败：' + e.message, 'err'); }
   };
   $('#browsePool').onclick = () => folderBrowser($('#setPool').value, p => { $('#setPool').value = p; });
@@ -933,7 +964,7 @@ function newLibModal() {
         try {
           const r = await api('api/newlib', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
           closeModal(); toast('已创建：' + name, 'ok');
-          S.pool = await api('api/pool'); S.check = S.timeline = S.todos = null; renderChrome();
+          await fetchPool(); S.timeline = S.todos = null; renderChrome();
           location.hash = '#/lib/' + encodeURIComponent(name);
         } catch (e) { toast('创建失败：' + e.message, 'err'); btn.disabled = false; btn.textContent = '创建'; }
       };
@@ -988,10 +1019,10 @@ function newPoolWizard() {
         <pre class="log-box">${esc((r.output || '').slice(0, 2600))}</pre>`;
       $('#wzNext').textContent = '进入新池'; $('#wzNext').disabled = false;
       $('#wzNext').onclick = async () => {
-        closeModal(); S.pool = await api('api/pool'); S.check = S.timeline = S.todos = null;
+        closeModal(); await fetchPool(); S.timeline = S.todos = null;
         renderChrome(); location.hash = '#/overview'; toast('已切换到新池', 'ok');
       };
-      S.pool = await api('api/pool');
+      await fetchPool();
     } catch (e) {
       toast('创建失败：' + e.message, 'err'); btn.disabled = false; btn.textContent = '创建';
     }
@@ -1033,7 +1064,7 @@ function importModal() {
           if (!r.ok || !d.ok) { out.textContent = '导入失败：' + (d.error || r.status); btn.disabled = false; btn.textContent = '开始导入'; return; }
           const libs = (d.inspect && d.inspect.libs) || [];
           out.textContent = `已导入：${libs.map(l => (l.name || l) + (l.docs ? `（${l.docs} 篇）` : '')).join('、') || '完成'}`;
-          S.pool = await api('api/pool'); S.check = S.timeline = S.todos = null; renderChrome();
+          await fetchPool(); S.timeline = S.todos = null; renderChrome();
           toast('导入完成', 'ok');
         } catch (e) { toast('导入失败：' + e.message, 'err'); btn.disabled = false; btn.textContent = '开始导入'; }
       };

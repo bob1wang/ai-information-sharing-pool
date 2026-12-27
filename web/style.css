@@ -87,14 +87,9 @@ input, select, textarea { font: inherit; color: inherit; }
 }
 .brand { padding: 18px 18px 12px; display: flex; gap: 11px; align-items: center; }
 .orb {
-  width: 34px; height: 34px; border-radius: 11px; flex: 0 0 auto;
-  background: conic-gradient(from 210deg, #4f5bff, #06b6d4, #7c5cff, #4f5bff);
+  width: 34px; height: 34px; border-radius: 9px; flex: 0 0 auto; display: block;
   box-shadow: 0 6px 16px -6px rgba(79, 91, 255, .8);
   position: relative;
-}
-.orb::after {
-  content: ""; position: absolute; inset: 3px; border-radius: 8px;
-  background: linear-gradient(160deg, rgba(255, 255, 255, .55), rgba(255, 255, 255, 0) 60%);
 }
 .brand-txt { min-width: 0; flex: 1; }
 .brand-new { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; color: var(--faint); border: 1px solid var(--line); background: var(--surface-2); transition: all .15s; }

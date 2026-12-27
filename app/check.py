@@ -153,9 +153,12 @@ def check_links(root: str | Path) -> list[dict]:
     return bad
 
 
-def annotate_pool(pool: dict) -> dict:
-    """把体检评级挂到 pool 的每个库上，前端只认 check 一个口径。"""
-    r = check_pool(pool['root'])
+def annotate_pool(pool: dict, check: dict | None = None) -> dict:
+    """把体检评级挂到 pool 的每个库上，前端只认 check 一个口径。
+
+    check 可传入已算好的 check_pool() 结果，省掉一次全池体检（每次体检要读一遍所有 MD）。
+    """
+    r = check or check_pool(pool['root'])
     by = {l['name']: l for l in r['libraries']}
     for lib in pool['libraries']:
         c = by.get(lib['name'], {})
