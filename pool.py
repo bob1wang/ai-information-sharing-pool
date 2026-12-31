@@ -115,8 +115,14 @@ def cmd_check(args):
     bad_docs = [d['path'] for d in (man.get('docs') or []) if not (Path(args.pool) / d['path']).exists()]
     no_source = []
     for n in gated:
-        if n in libs and not _gate_lib_sources(Path(args.pool), n):
-            no_source.append(n)
+        if n not in libs:
+            continue
+        ls = _gate_lib_sources(Path(args.pool), n)
+        env = _gate_env_source(Path(args.pool), n)
+        pit = len(_uniqify(ls[0][2])) if ls else 0
+        envn = len(_uniqify(env[2])) if env else 0
+        if pit < 2 or envn < 2:
+            no_source.append(f'{n}（本库坑 {pit} 行 / 本库环境 {envn} 行）')
     drift = len(no_dir) + len(not_gated) + len(bad_docs) + len(no_source)
     print('门禁清单漂移（gated_libs ↔ 池内库目录；不扣分、只提示）：'
           + (f'{drift} 处' if drift else '无漂移'))
@@ -127,8 +133,8 @@ def cmd_check(args):
     if bad_docs:
         print('  · 必读外链路径不存在：' + '、'.join(bad_docs))
     if no_source:
-        print('  · 本库坑题无源（05-1/00-6/00-4 均抽不到行）：' + '、'.join(no_source)
-              + '（该库的「本库坑」探针会降级为池根题）')
+        print('  · 本库槽供给不足（<2 行，抽题易降级为池根题）：' + '；'.join(no_source)
+              + '（补 `05-1` 结论句或 README 环境行即可）')
     for l in r['libraries']:
         if l['issues'] and l['grade'] != '合规':
             print(f'  · {l["name"]}：' + '；'.join(l['issues']))
