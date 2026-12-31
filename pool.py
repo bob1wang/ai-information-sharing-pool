@@ -1366,6 +1366,26 @@ def cmd_begin(args):
     return 0
 
 
+def _gate_reason_code(reason):
+    """把失败原因归一成可统计的原因码（供 gateaud 查高频）。"""
+    r = reason or ''
+    pairs = [
+        ('访问码不存在', '码不存在'),
+        ('已用过', '码已用'),
+        ('绑定的是', '绑定不符'),
+        ('已过期', '码过期'),
+        ('答错次数超限', '超次作废'),
+        ('探针答案不对', '探针答错'),
+        ('结果码对不上', '配对不符'),
+        ('没有访问码', '无配对'),
+        ('未走 gate', '无配对'),
+    ]
+    for k, v in pairs:
+        if k in r:
+            return v
+    return '其他'
+
+
 def _gate_audit(root, lib, ai, reason, access_code='', result_code='', kind='配对未对上'):
     """门禁未通过时自动落账（Bob 2026-12-31）：追加一行到 _AI助手信息/门禁/审计.md，并留 jsonl 备机读。
 
@@ -1376,7 +1396,8 @@ def _gate_audit(root, lib, ai, reason, access_code='', result_code='', kind='配
         d.mkdir(parents=True, exist_ok=True)
         md = d / '审计.md'
         head = ('# 门禁审计（自动记录，勿手改）\n\n'
-                '> 由 `pool.py` 在门禁未通过时自动追加：finish 阶段会话配对未对上（含门禁缺失）。\n\n'
+                '> 由 `pool.py` 在门禁未通过时自动追加：finish 阶段会话配对未对上（含门禁缺失）。\n'
+                '> 查高频失败点：`python pool.py gateaud "<池>" --days 30`（读 `审计.jsonl`，只读统计）。\n\n'
                 '| 时间 | 库 | 执行 | 类型 | 访问码 | 结果码 | 原因 |\n'
                 '|---|---|---|---|---|---|---|\n')
         if not md.exists():
@@ -1388,13 +1409,54 @@ def _gate_audit(root, lib, ai, reason, access_code='', result_code='', kind='配
         jl = d / '审计.jsonl'
         with jl.open('a', encoding='utf-8') as f:
             f.write(json.dumps({'at': time.strftime('%Y-%m-%d %H:%M:%S'), 'lib': lib, 'ai': ai,
-                                'kind': kind, 'access_code': access_code,
+                                'kind': kind, 'code': _gate_reason_code(reason),
+                                'access_code': access_code,
                                 'result_code': result_code, 'reason': reason},
                                ensure_ascii=False) + '\n')
         return str(md.relative_to(root)).replace('\\', '/')
     except Exception as e:  # noqa: BLE001
         print(f'  ! 门禁审计写入失败：{e}')
         return ''
+
+
+def cmd_gateaud(args):
+    """门禁审计汇总：按库/类型/原因码统计失败次数，找高频卡点（只读，不改任何文件）。"""
+    from collections import Counter
+    root = Path(args.pool)
+    jl = root / '_AI助手信息' / '门禁' / '审计.jsonl'
+    if not jl.exists():
+        print('门禁审计为空（没有失败记录）。')
+        return 0
+    cutoff = ''
+    if args.days:
+        cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - args.days * 86400))
+    rows = []
+    for ln in jl.read_text(encoding='utf-8').splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            d = json.loads(ln)
+        except Exception:
+            continue
+        if args.lib and d.get('lib') != args.lib:
+            continue
+        if cutoff and d.get('at', '') < cutoff:
+            continue
+        rows.append(d)
+    print(f'\n门禁审计  池：{root}  范围：{args.lib or "全池"}  窗口：{"全部" if not args.days else str(args.days) + " 天"}')
+    if not rows:
+        print('  窗口内没有失败记录。')
+        return 0
+    print(f'  合计 {len(rows)} 次未通过')
+    for title, key in (('按类型', 'kind'), ('按原因码', 'code'), ('按库', 'lib'), ('按执行者', 'ai')):
+        cnt = Counter(r.get(key) or '-' for r in rows).most_common(args.top)
+        print(f'  {title}：' + '，'.join(f'{k} {v}' for k, v in cnt))
+    print('  最近 3 条：')
+    for r in rows[-3:]:
+        print(f"    {r.get('at')} {r.get('lib')} {r.get('kind')}({r.get('code')}) {r.get('reason')[:40]}")
+    return 0
+
 
 
 def _close_session(root, lib, ai):
@@ -1702,6 +1764,13 @@ def main():
     p.add_argument('--lib', required=True, help='本次工作的项目库名')
     p.add_argument('--ai', default='AI', help='执行者名称')
     p.set_defaults(func=cmd_gate)
+
+    p = sub.add_parser('gateaud', help='门禁审计汇总：按库/类型/原因码统计失败次数，找高频卡点（只读）', epilog='例子：gateaud <池> --days 30；--lib SOP 只看某库', formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('pool')
+    p.add_argument('--lib', default='', help='只统计某库；留空=全池')
+    p.add_argument('--days', type=int, default=30, help='回看天数（0=全部，默认 30）')
+    p.add_argument('--top', type=int, default=5, help='每类列前 N（默认 5）')
+    p.set_defaults(func=cmd_gateaud)
 
     p = sub.add_parser('finish', help='交付收口：sync→留痕→event→db check→断链→git提交→交付凭证', epilog='例子：finish <池> --lib SOP --title 标题 --summary "分级：小改；一句话" --ai 名字', formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('pool')
