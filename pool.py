@@ -1330,6 +1330,10 @@ def cmd_begin(args):
         result_code, err = _gate_verify(root, args.lib, ai, getattr(args, 'gate', ''), getattr(args, 'answer', []))
         if err:
             print(f'✗ 门禁未过：{err}')
+            audit = _gate_audit(root, args.lib, ai, err, access_code=getattr(args, 'gate', '') or '',
+                                kind='begin 未过')
+            if audit:
+                print(f'  已自动记录：{audit}')
             print(f'  本库已启用门禁：先跑 python pool.py gate "{root}" --lib {args.lib} --ai {ai} 领访问码，读完必读外链再 begin。')
             return 1
         gate_info = {'access_code': args.gate, 'result_code': result_code}
@@ -1362,6 +1366,37 @@ def cmd_begin(args):
     return 0
 
 
+def _gate_audit(root, lib, ai, reason, access_code='', result_code='', kind='配对未对上'):
+    """门禁未通过时自动落账（Bob 2026-12-31）：追加一行到 _AI助手信息/门禁/审计.md，并留 jsonl 备机读。
+
+    返回写盘后的相对路径；失败只打印不中断收口（审计不能反过来挡住收口）。
+    """
+    try:
+        d = root / '_AI助手信息' / '门禁'
+        d.mkdir(parents=True, exist_ok=True)
+        md = d / '审计.md'
+        head = ('# 门禁审计（自动记录，勿手改）\n\n'
+                '> 由 `pool.py` 在门禁未通过时自动追加：finish 阶段会话配对未对上（含门禁缺失）。\n\n'
+                '| 时间 | 库 | 执行 | 类型 | 访问码 | 结果码 | 原因 |\n'
+                '|---|---|---|---|---|---|---|\n')
+        if not md.exists():
+            md.write_text(head, encoding='utf-8')
+        row = f'| {time.strftime("%Y-%m-%d %H:%M:%S")} | {lib} | {ai} | {kind} | ' \
+              f'{access_code or "-"} | {result_code or "-"} | {reason} |\n'
+        with md.open('a', encoding='utf-8') as f:
+            f.write(row)
+        jl = d / '审计.jsonl'
+        with jl.open('a', encoding='utf-8') as f:
+            f.write(json.dumps({'at': time.strftime('%Y-%m-%d %H:%M:%S'), 'lib': lib, 'ai': ai,
+                                'kind': kind, 'access_code': access_code,
+                                'result_code': result_code, 'reason': reason},
+                               ensure_ascii=False) + '\n')
+        return str(md.relative_to(root)).replace('\\', '/')
+    except Exception as e:  # noqa: BLE001
+        print(f'  ! 门禁审计写入失败：{e}')
+        return ''
+
+
 def _close_session(root, lib, ai):
     """finish 时找同库同执行者最新 open 会话，关闭并返回比对摘要；无登记返回提示。"""
     sess_dir = root / '_AI助手信息' / '会话'
@@ -1384,6 +1419,9 @@ def _close_session(root, lib, ai):
     if lib in (man.get('gated_libs') or []) and d.get('tier') != '只读':
         if not g:
             gate_note, gate_ok = ' 门禁缺失（会话无访问码/结果码配对）', False
+            audit = _gate_audit(root, lib, ai, '会话没有访问码/结果码（未走 gate/begin 配对）')
+            if audit:
+                gate_note += f'，已记 {audit}'
         else:
             gf = root / '_AI助手信息' / '门禁' / f"{g.get('access_code', '')}.json"
             rec = json.loads(gf.read_text(encoding='utf-8')) if gf.exists() else {}
@@ -1391,6 +1429,12 @@ def _close_session(root, lib, ai):
                 gate_note = f" 门禁配对✓ {g['access_code']}→{g['result_code']}"
             else:
                 gate_note, gate_ok = ' 门禁配对✗（结果码与访问码对不上）', False
+                audit = _gate_audit(root, lib, ai,
+                                    f"结果码对不上（记录 {g.get('result_code') or '-'}，"
+                                    f"门禁记录 {rec.get('result_code') or '缺失'}）",
+                                    access_code=g.get('access_code', ''), result_code=g.get('result_code', ''))
+                if audit:
+                    gate_note += f'，已记 {audit}'
     now_dirty = _git_lines(root, 'status', '--porcelain')
     base = set(d.get('dirty_baseline') or [])
     new_changes = [ln for ln in now_dirty if ln not in base]
