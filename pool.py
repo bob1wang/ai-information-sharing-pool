@@ -92,6 +92,19 @@ def cmd_check(args):
         print(''.join(_pad(v, w) for v, (_, w) in zip(row, cols)))
     print('-' * 100)
     print(f'评级汇总：{r["grades"]}   需整改：{r["need_fix"] or "无"}')
+    env_miss = [l['name'] for l in r['libraries'] if l.get('env_hit', 3) < 3]
+    ai_stale = [l['name'] for l in r['libraries'] if l.get('ai_entry') == 'stale']
+    ai_none = [l['name'] for l in r['libraries'] if l.get('ai_entry') == 'none']
+    print('环境行（README 元信息头：本机工作目录/仓库与分支/运行地址，不扣分、只提示）：缺项 '
+          f'{len(env_miss)} 库' + (f' —— {"、".join(env_miss)}' if env_miss else '，全齐'))
+    print('00-7 生成器：待刷新 ' + f'{len(ai_stale)} 库'
+          + (f' —— {"、".join(ai_stale)}' if ai_stale else '，全部最新')
+          + (f'；无 00-7 {len(ai_none)} 库' if ai_none else ''))
+    bulk_hits = [(l['name'], b) for l in r['libraries'] for b in l.get('bulk', [])]
+    print('体量阈值（单篇 MD 100KB / fact 500 条 / 已推翻 20% / 未关闭 todo 50 / 00-7 150 行；'
+          '不扣分、只提示）：' + (f'触发 {len(bulk_hits)} 项' if bulk_hits else '0 项触发，全在基线内'))
+    for name, b in bulk_hits:
+        print(f'  · {name}：{b}')
     for l in r['libraries']:
         if l['issues'] and l['grade'] != '合规':
             print(f'  · {l["name"]}：' + '；'.join(l['issues']))
@@ -290,7 +303,7 @@ def write_index_stubs(lib: Path, name: str):
         '00-3_自拟项清单.md': '# 自拟项清单\n\n| 编号 | 自拟内容 | 所在位置 | 依据 |\n|---|---|---|---|\n',
         '00-4_待补充与未决事项总表.md': '# 待补充与未决事项总表\n\n| 编号 | 事项 | 为什么重要 | 状态 |\n|---|---|---|---|\n| `A01` | 项目目标与边界 | 决定后面所有内容 | 待补充 |\n',
         '00-0_编号映射与规范偏差.md': '# 00-0 · 编号映射与规范偏差\n\n> 与标准骨架不一致之处登记在此。\n\n| # | 偏差 | 现状 | 处理 |\n|---|---|---|---|\n| — | 暂无 | — | — |\n',
-        '00-6_交接完成测试.md': '# 00-6 · 交接完成测试\n\n> 接手者开卷作答，每题 20 分，≥85 通过；答案须附出处，无出处计 0 分；得分由判分人回填，不自报。\n\n## 题目\n\n1. 【待补充】有内容后按本库 fact 出 5 道探针题并附答案要点。\n\n## 评分表\n\n| 日期 | 接手者 | 得分 | 判分人 | 备注 |\n|---|---|---|---|---|\n',
+        '00-6_交接完成测试.md': '# 00-6 · 交接完成测试（环境三问）\n\n> 用途：接手者必须先答出本项目三条环境事实；答不出＝未接手，不许开始改。\n> 判分不设分数：每题必须写出 fact 编号 +（出处：文件#节号）；写不出编号＝没查过库，编造同判不过。\n> 三问固定（不随内容多少变化）：Q1 本机工作目录与池内登记副本 / Q2 线上版本与构建 / Q3 发布通道与当前卡点。\n\n## 题目\n\n1. 本项目本机工作目录在哪？池内哪一份是登记副本、以哪份为准？\n2. 线上现在跑的是哪个构建（入口文件名）与哪笔提交？\n3. 发布走哪条通道？当前卡在哪一步、下一步由谁来做？\n\n## 答案要点（判分用，作答前不得看）\n\n1. 【待补充】建库后按本库实际登记补 fact 编号与出处。\n2. 【待补充】\n3. 【待补充】\n\n## 评分表（只判过/不过，不记分）\n\n| 日期 | 接手者 | Q1 出处 | Q2 出处 | Q3 出处 | 结论 | 备注 |\n|---|---|---|---|---|---|---|\n',
         '00-5_接手快速上手指南.md': f'# 接手快速上手指南\n\n## 一句话\n\n【待补充】\n\n## 阅读顺序\n\n1. README → 2. 00-4 欠账 → 3. 01-1 定位\n\n## 动手前红线\n\n| 红线 | 说明 |\n|---|---|\n| 不改 10_原始资料 | 证据原件只读 |\n| 凭证不入库 | 密码/Key 一律不写 |\n',
     }
     for fn, body in docs.items():
@@ -715,6 +728,10 @@ def cmd_db(args):
         print('  2) 每条结论末尾写（出处：文件#节号），写不出就不许写结论')
         print('  3) 查不到要分清「库里没有」（L0-无记录）和「库未迁移」（L0-空库）')
         print('  4) 写库只能 db add；改完必须回写 MD；交付前跑 db check')
+        print('  5) 【先查硬约束】问到路径/目录/地址/端口/账号/版本/仓库/发布/部署/副本 → 必须先 db ask')
+        print('     （环境类可直接 `db ask ... --env` 列全部带路径/IP 的条目），回答必须以 fact 编号+出处落地；')
+        print('     扫盘（Get-ChildItem、看 mtime、翻 D:\\!Project）只能当旁证，不能当答案，更不能拿它断言"库里没写"。')
+        print('  6) 要说"库里没这条"之前，至少换 2 种说法再 ask 一次，并写出查过的词；fact 条数没变 ≠ 库里没有旧条目。')
         print('把上面"体量"那一行原样贴给用户——这是你跑过自检的证据。')
         return 0
 
@@ -773,10 +790,12 @@ def cmd_db(args):
         return 0
 
     if sub == 'ask':
-        if not args.q:
-            print('✗ 需要 --q "问题"')
+        if not args.q and not args.env:
+            print('✗ 需要 --q "问题"（环境类问题可加 --env 直接列全部环境事实）')
             return 2
-        r = dbmod.ask(args.pool, lib, args.q, limit=args.limit, actor=args.actor)
+        if not args.q:
+            args.q = '（环境事实清单：路径/IP/端口/部署）'
+        r = dbmod.ask(args.pool, lib, args.q, limit=args.limit, actor=args.actor, env=args.env)
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=1))
             return 0
@@ -1398,31 +1417,38 @@ def cmd_finish(args):
     # 1) 标记块投影（幂等）
     r = dbmod.sync(args.pool, lib, actor=ai)
     sync_fail = len(r.get('fail') or [])
-    print(f"  [1/6] sync 投影：标记块 {r.get('total', 0)}，新写 {len(r.get('ok') or [])}，"
+    print(f"  [1/7] sync 投影：标记块 {r.get('total', 0)}，新写 {len(r.get('ok') or [])}，"
           f"跳过 {len(r.get('skip') or [])}，失败 {sync_fail}")
 
-    # 2) 留痕 + 台账
+    # 2) 刷新本库 00-7：事件驱动——谁收口，谁的入口就不会落后于生成器（2026-12-31 B 方案）
+    try:
+        g = aientry.gen_lib(root, root / lib, force=True)
+        print(f"  [2/7] 00-7 已刷新（{g.get('action')}，生成器 {aientry.GEN_VER}）")
+    except Exception as e:  # noqa: BLE001
+        print(f'  [2/7] 00-7 刷新失败：{e}')
+
+    # 3) 留痕 + 台账
     log_args = argparse.Namespace(pool=args.pool, title=args.title, body=args.summary,
                                   lib=lib, result='finish 收口，核查结果见交付凭证',
                                   has_secret=False)
     cmd_log(log_args)
-    print('  [2/6] 留痕与台账已记')
+    print('  [3/7] 留痕与台账已记')
 
     # 3) event 流水（真实工作才有 event；本命令即工作收口）
     ev = dbmod.add(args.pool, lib, 'event', summary=f'{args.title}：{args.summary}',
                    source=f'_AI助手信息/工作留痕/{today}.md', actor=ai)
-    print(f"  [3/6] event#{ev['id']} 已写入")
+    print(f"  [4/7] event#{ev['id']} 已写入")
 
     # 4) db check 本库
     chk = dbmod.check_lib(args.pool, lib)
     verdict = chk['verdict']
-    print(f'  [4/6] db check {lib}：{verdict}')
+    print(f'  [5/7] db check {lib}：{verdict}')
     for cid, level, msg in chk['items']:
         print(f'        [{level}] {cid}  {msg}')
 
     # 5) 全池断链
     bad_links = [b for b in check_links(args.pool) if b['kind'] != 'soft']
-    print(f'  [5/6] 断链检查：硬断链 {len(bad_links)} 处')
+    print(f'  [6/7] 断链检查：硬断链 {len(bad_links)} 处')
     for b in bad_links[:20]:
         print(f'        [{b["kind"]}] {b["file"]}  →  {b["target"]}')
 
@@ -1459,7 +1485,7 @@ def cmd_finish(args):
         else:
             h = git('rev-parse', '--short', 'HEAD')
             commit = f'{h.stdout.strip()}（无文件变更，未新建提交）'
-    print(f'  [6/6] git：{commit}')
+    print(f'  [7/7] git：{commit}')
 
     ok = verdict != '不合格' and not bad_links and sync_fail == 0 and sess_ok
     print('\n── 交付凭证 ─────────────────────────────')
@@ -1575,6 +1601,8 @@ def main():
     p.add_argument('--id', type=int, default=None, help='peek 的 fact 编号')
     p.add_argument('--max-chars', type=int, default=6000, help='peek 最多返回多少字符')
     p.add_argument('--q', default='', help='ask 的问题原话 / gap 的缺口原问题')
+    p.add_argument('--env', action='store_true',
+                   help='ask 时直接列出本库全部环境事实（带盘符路径/IP/端口），用于"项目在哪/线上哪版"')
     p.add_argument('--why', dest='note', default='', help='gap 缺的是什么')
     p.add_argument('--file', default='', help='batch 的清单文件（TSV/CSV）')
     p.add_argument('--max', type=int, default=12, help='batch 单次条数上限（默认 12）')

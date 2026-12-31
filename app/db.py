@@ -966,8 +966,39 @@ def add_alias(pool, lib: str, spoken: str, canon: str, note: str = '') -> dict:
     return {'lib': lib, 'spoken': spoken, 'canon': canon, 'inserted': n}
 
 
-def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str = '') -> dict:
-    """三层回退（历史问 / 精确+别名 / 全文兜底）→ 三源核对 → 无证据则报 L0。"""
+_ENV_PATH_RE = re.compile(r'([A-Za-z]:\\|(?:\d{1,3}\.){3}\d{1,3}|(?<![\d:]):\d{4}(?![\d]))')
+_ENV_WORD_RE = re.compile(r'路径|目录|地址|在哪|位置|端口|账号|账户|版本|仓库|分支|发布|部署|副本|工作目录|线上|服务器|构建|提交')
+_ENV_TOPIC_KW = ('环境', '路径', '地址', '部署', '发布', '仓库')
+
+
+def _is_env_fact(statement: str, topic: str = '') -> bool:
+    """判定一条 fact 是否属于「环境事实」：带盘符路径 / IP / 端口号，或主题属于环境类。"""
+    s = statement or ''
+    if _ENV_PATH_RE.search(s):
+        return True
+    return any(k in (topic or '') for k in _ENV_TOPIC_KW)
+
+
+def _is_env_question(q: str) -> bool:
+    """问句是否在问环境事实（在哪 / 什么地址 / 哪个版本 / 怎么发布……）。"""
+    return bool(_ENV_WORD_RE.search(q or ''))
+
+
+def _env_rank(statement: str, topic: str = '') -> int:
+    """0 = 带盘符路径（"项目在哪"的答案几乎都在这类）；1 = IP/端口/环境主题；2 = 其它。"""
+    s = statement or ''
+    if re.search(r'[A-Za-z]:\\', s):
+        return 0
+    return 1 if _is_env_fact(s, topic) else 2
+
+
+def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str = '',
+        env: bool = False) -> dict:
+    """三层回退（历史问 / 精确+别名 / 全文兜底）→ 三源核对 → 无证据则报 L0。
+
+    env=True 时不检索，直接列出本库全部「环境事实」（带路径/IP/端口），
+    用于"项目在哪 / 线上哪一版 / 怎么发布"这类问句——不查就答，正是 P24 那类误判的来源。
+    """
     root = lib_path(pool, lib)
     res = {'lib': lib, 'q': q, 'layer': '', 'terms': [], 'alias_used': [],
            'answers': [], 'fallback': '', 'nearest': [], 'note': ''}
@@ -1027,9 +1058,27 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
             if item['verified']:
                 out.append(item)
         if out:
+            if _is_env_question(q):
+                out = sorted(out, key=lambda x: (_env_rank(x['statement'], x['topic']),
+                                                x['statement'][:40]))
             res['layer'] = layer
             res['answers'] = out[:limit]
         return bool(out)
+
+    # 0) --env：直接列本库全部环境事实，不打分、不检索
+    if env:
+        c2 = connect(pool, lib)
+        rows = [dict(r) for r in c2.execute(
+            "SELECT * FROM fact WHERE lib=? AND status!='已推翻'", (lib,)).fetchall()]
+        c2.close()
+        rows = [r for r in rows if _is_env_fact(r.get('statement'), r.get('topic'))]
+        rows.sort(key=lambda r: (_env_rank(r.get('statement'), r.get('topic')), r.get('id') or 0))
+        res['terms'] = ['--env']
+        verify(rows, 'L1-环境清单')
+        if not res['answers']:
+            res['note'] = ('本库没有带路径/IP/端口的环境事实——先在 README 元信息头登记'
+                           '（工作目录/仓库分支/线上地址与发布方式）再谈"库里没写"。')
+        return res
 
     # 1) 历史同问：只作提示，不再直接把上次的条目当答案。
     #    老做法会把"上一次恰好答错/答偏"的结论固化成永久答案，等于把错误锁死（P28）。
@@ -1047,6 +1096,9 @@ def ask(pool, lib: str, q: str, limit: int = 5, use_log: bool = True, actor: str
             verify(rows, 'L2-别名扩展' if res['alias_used'] else 'L1-精确')
             if not res['answers']:
                 res['note'] = '库里有相近条目，但指针回原文核对未通过，已降级'
+            elif _is_env_question(q):
+                hint = '环境类问句：已把带路径/IP/端口的条目提到前面；要一次看全加 --env'
+                res['note'] = f'{res["note"]}｜{hint}' if res['note'] else hint
 
     # 3) 全文兜底（只有库内没答案时才读盘）
     if not res['answers']:

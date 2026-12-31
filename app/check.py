@@ -12,7 +12,36 @@ STD_DIRS = ['01_整体架构', '02_模块关系', '03_实施过程', '04_关键�
             '06_解决方案', '07_优化调整', '08_效果与验证', '09_运维SOP', '10_原始资料', '11_项目成果']
 REQ = ['00-1', '00-2', '00-3', '00-4', '00-5']
 META_KEYS = ['同步目标', '标注规则', '编造禁令', '入口']
+# 环境三行（2026-12-31 B 方案）：只做"提示位"，不进评分——
+# 缺了不扣分，但每次体检都点名，避免"项目在哪"又靠扫盘才找到（05-1 P25）。
+ENV_KEYS = ['本机工作目录', '仓库与分支', '运行地址']
 SKIP = {'.git', 'node_modules', '__pycache__', '_db'}
+# 体量阈值（2026-12-31）：只提示、不进评分。"定期压缩"没人记得，改成阈值触发——
+# 没触发就当基线，触发了才有人去看；10_原始资料 是证据原件区，不参与瘦身提示（04-1 决策 13）。
+BULK_MD_KB = 100        # 单篇 MD 超 100KB → 建议按年/月分卷
+BULK_FACT = 500         # 单库有效 fact 超 500 → 归档或合并同义
+BULK_SUPERSEDED = 0.20  # 已推翻占比超 20% → 旧结论归档
+BULK_TODO = 50          # 未关闭 todo 超 50 → 归档已关闭项
+BULK_ENTRY_LINES = 150  # 00-7 超 150 行 → 瘦身入口
+
+
+def _db_counts(lib: Path) -> dict:
+    """读该库 SQLite 的行数（只读、失败静默）。没有库文件就返回空。"""
+    import sqlite3
+    p = lib / '_db' / f'{lib.name}.db'
+    if not p.exists():
+        return {}
+    try:
+        con = sqlite3.connect(f'file:{p.as_posix()}?mode=ro', uri=True)
+        try:
+            valid = con.execute("select count(*) from fact where status='有效'").fetchone()[0]
+            gone = con.execute("select count(*) from fact where status='已推翻'").fetchone()[0]
+            todo = con.execute("select count(*) from todo where status='待办'").fetchone()[0]
+        finally:
+            con.close()
+        return {'valid': valid, 'superseded': gone, 'todo': todo}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def check_library(lib: Path) -> dict:
@@ -35,9 +64,11 @@ def check_library(lib: Path) -> dict:
 
     readme = lib / 'README.md'
     meta_hit = 0
+    env_hit = 0
     if readme.exists():
         head = '\n'.join(read_text(readme).splitlines()[:20])
         meta_hit = sum(1 for k in META_KEYS if k in head)
+        env_hit = sum(1 for k in ENV_KEYS if k in head)
 
     md = [p for p in lib.rglob('*.md') if not any(x in SKIP for x in p.parts)]
     # 溯源口径（2026-12-19 修正）：只算正文文档（排除 00 索引与 README，它们是导航不是事实载体）；
@@ -87,6 +118,46 @@ def check_library(lib: Path) -> dict:
     if grade == '合规':  # 已合规的库不再提示偏差声明
         issues = [x for x in issues if '偏差声明' not in x]
 
+    # 00-7 生成器漂移：提示词是生成物，生成器改了却没重生成，全池会继续发旧口径
+    ai_state = 'none'
+    try:
+        from .aientry import GEN_VER as _GEN_VER
+    except Exception:  # noqa: BLE001
+        _GEN_VER = ''
+    if idx_dirs:
+        p07 = lib / idx_dirs[0] / '00-7_AI接手提示词.md'
+        if p07.exists():
+            m07 = re.search(r'\*\*生成器\*\*：\s*(\S+)', read_text(p07))
+            ai_state = 'ok' if (m07 and m07.group(1) == _GEN_VER) else 'stale'
+
+    # 体量/堆积提示位：只提示不扣分，不进 score 也不影响 grade
+    biggest, big_bytes = '', 0
+    for p in md:
+        rel = p.relative_to(lib).as_posix()
+        if rel.startswith('10_原始资料'):   # 证据原件区禁改，不提示瘦身
+            continue
+        b = p.stat().st_size
+        if b > big_bytes:
+            biggest, big_bytes = rel, b
+    counts = _db_counts(lib)
+    entry_lines = 0
+    if idx_dirs:
+        p07 = lib / idx_dirs[0] / '00-7_AI接手提示词.md'
+        if p07.exists():
+            entry_lines = len(read_text(p07).splitlines())
+    bulk = []
+    if big_bytes > BULK_MD_KB * 1024:
+        bulk.append(f'单篇 {biggest} {big_bytes // 1024}KB>{BULK_MD_KB}KB（建议分卷）')
+    if counts.get('valid', 0) > BULK_FACT:
+        bulk.append(f'fact 有效 {counts["valid"]}>{BULK_FACT} 条（归档或合并同义）')
+    total_fact = counts.get('valid', 0) + counts.get('superseded', 0)
+    if total_fact and counts.get('superseded', 0) / total_fact > BULK_SUPERSEDED:
+        bulk.append(f'已推翻 {counts["superseded"]}/{total_fact}（旧结论归档）')
+    if counts.get('todo', 0) > BULK_TODO:
+        bulk.append(f'未关闭 todo {counts["todo"]}>{BULK_TODO}（归档已关项）')
+    if entry_lines > BULK_ENTRY_LINES:
+        bulk.append(f'00-7 {entry_lines} 行>{BULK_ENTRY_LINES}（瘦身入口）')
+
     return {
         'name': lib.name,
         'docs': len(md),
@@ -97,12 +168,20 @@ def check_library(lib: Path) -> dict:
         'required_missing': missing,
         'required_old': old,
         'meta': f'{meta_hit}/4',
+        'env': f'{env_hit}/3',
+        'env_hit': env_hit,
+        'ai_entry': ai_state,
         'sxx': f'{round(sxx_ratio * 100)}% ({sxx}/{len(content)})',
         'sxx_ratio': round(sxx_ratio, 3),
         'dev': '有' if dev else '无',
         'empty_dirs': empty,
         'grade': grade,
         'score': round(score),
+        'bulk': bulk,
+        'biggest_md': biggest,
+        'biggest_kb': big_bytes // 1024,
+        'entry_lines': entry_lines,
+        'counts': counts,
         'issues': issues,
     }
 
