@@ -11,6 +11,9 @@ from .scan import read_text, parse_meta_header
 STD_DIRS = ['01_整体架构', '02_模块关系', '03_实施过程', '04_关键决策', '05_问题与踩坑',
             '06_解决方案', '07_优化调整', '08_效果与验证', '09_运维SOP', '10_原始资料', '11_项目成果']
 REQ = ['00-1', '00-2', '00-3', '00-4', '00-5']
+INDEX_DIR_STD = '00_索引与导读'
+# 索引目录改名识别（00-4 B04 / 07-1 体检增强）：只提示"非标准命名/改名"，不进评分。
+INDEX_DIR_HINTS = ('索引', '交接指南')
 META_KEYS = ['同步目标', '标注规则', '编造禁令', '入口']
 # 环境三行（2026-12-31 B 方案）：只做"提示位"，不进评分——
 # 缺了不扣分，但每次体检都点名，避免"项目在哪"又靠扫盘才找到（05-1 P25）。
@@ -48,9 +51,21 @@ def check_library(lib: Path) -> dict:
     dirs = [p.name for p in lib.iterdir() if p.is_dir() and p.name not in SKIP]
     hits = [d for d in STD_DIRS if d in dirs]
     idx_dirs = [d for d in dirs if d.startswith('00')]
+    idx_renamed = [d for d in dirs if d != INDEX_DIR_STD and not d.startswith('00')
+                   and any(h in d for h in INDEX_DIR_HINTS)]
     idx_files = []
     if idx_dirs:
         idx_files = [p.name for p in (lib / idx_dirs[0]).iterdir() if p.is_file()]
+    elif idx_renamed:
+        idx_files = [p.name for p in (lib / idx_renamed[0]).iterdir() if p.is_file()]
+    if idx_dirs and idx_dirs[0] != INDEX_DIR_STD:
+        idx_note = f'00 索引目录非标准命名 {idx_dirs[0]}（建议 {INDEX_DIR_STD}）'
+    elif not idx_dirs and idx_renamed:
+        idx_note = f'00 索引目录改名 {idx_renamed[0]}（建议改为 {INDEX_DIR_STD}）'
+    elif not idx_dirs:
+        idx_note = '缺 00 索引目录'
+    else:
+        idx_note = ''
 
     found, missing, old = [], [], []
     for r in REQ:
@@ -108,7 +123,7 @@ def check_library(lib: Path) -> dict:
 
     issues = [x for x in [
         '' if skel_ok else f'缺标准目录 {11 - len(hits)} 个',
-        '' if idx_dirs else '缺 00 索引目录',
+        idx_note,
         '' if not missing else '缺必备文件 ' + '/'.join(missing),
         '' if meta_hit == 4 else f'元信息头缺 {4 - meta_hit} 项',
         '' if sxx_ratio > 0.5 else f'溯源覆盖偏低 {round(sxx_ratio*100)}%',
@@ -124,8 +139,9 @@ def check_library(lib: Path) -> dict:
         from .aientry import GEN_VER as _GEN_VER
     except Exception:  # noqa: BLE001
         _GEN_VER = ''
-    if idx_dirs:
-        p07 = lib / idx_dirs[0] / '00-7_AI接手提示词.md'
+    idx_use = idx_dirs[0] if idx_dirs else (idx_renamed[0] if idx_renamed else '')
+    if idx_use:
+        p07 = lib / idx_use / '00-7_AI接手提示词.md'
         if p07.exists():
             m07 = re.search(r'\*\*生成器\*\*：\s*(\S+)', read_text(p07))
             ai_state = 'ok' if (m07 and m07.group(1) == _GEN_VER) else 'stale'
@@ -141,8 +157,8 @@ def check_library(lib: Path) -> dict:
             biggest, big_bytes = rel, b
     counts = _db_counts(lib)
     entry_lines = 0
-    if idx_dirs:
-        p07 = lib / idx_dirs[0] / '00-7_AI接手提示词.md'
+    if idx_use:
+        p07 = lib / idx_use / '00-7_AI接手提示词.md'
         if p07.exists():
             entry_lines = len(read_text(p07).splitlines())
     bulk = []
@@ -164,6 +180,7 @@ def check_library(lib: Path) -> dict:
         'skeleton': f'{len(hits)}/11',
         'skeleton_hits': len(hits),
         'index_dir': idx_dirs[0] if idx_dirs else '',
+        'index_dir_note': idx_note,
         'required': '齐' if not missing and not old else ('缺 ' + '/'.join(missing) if missing else '旧命名 ' + '/'.join(old)),
         'required_missing': missing,
         'required_old': old,

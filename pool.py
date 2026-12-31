@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -105,6 +106,29 @@ def cmd_check(args):
           '不扣分、只提示）：' + (f'触发 {len(bulk_hits)} 项' if bulk_hits else '0 项触发，全在基线内'))
     for name, b in bulk_hits:
         print(f'  · {name}：{b}')
+    # 门禁清单漂移（2026-12-31 三家讨论 P0-4）：清单与池内库目录对账、docs 路径、本库坑槽无源
+    man = _gate_manifest(Path(args.pool))
+    gated = man.get('gated_libs') or []
+    libs = [l['name'] for l in r['libraries']]
+    no_dir = [g for g in gated if g not in libs]
+    not_gated = [n for n in libs if n not in gated]
+    bad_docs = [d['path'] for d in (man.get('docs') or []) if not (Path(args.pool) / d['path']).exists()]
+    no_source = []
+    for n in gated:
+        if n in libs and not _gate_lib_sources(Path(args.pool), n):
+            no_source.append(n)
+    drift = len(no_dir) + len(not_gated) + len(bad_docs) + len(no_source)
+    print('门禁清单漂移（gated_libs ↔ 池内库目录；不扣分、只提示）：'
+          + (f'{drift} 处' if drift else '无漂移'))
+    if no_dir:
+        print('  · 清单里有、池内无此库：' + '、'.join(no_dir) + '（建议从 gated_libs 移除）')
+    if not_gated:
+        print('  · 池内有库、未纳入门禁：' + '、'.join(not_gated) + '（纳入与否待裁定）')
+    if bad_docs:
+        print('  · 必读外链路径不存在：' + '、'.join(bad_docs))
+    if no_source:
+        print('  · 本库坑题无源（05-1/00-6/00-4 均抽不到行）：' + '、'.join(no_source)
+              + '（该库的「本库坑」探针会降级为池根题）')
     for l in r['libraries']:
         if l['issues'] and l['grade'] != '合规':
             print(f'  · {l["name"]}：' + '；'.join(l['issues']))
@@ -687,6 +711,8 @@ def cmd_db(args):
     if sub == 'query':
         rows = dbmod.query(args.pool, lib, sql=args.sql, table=args.table, topic=args.topic,
                            status=args.status, grep=args.grep, limit=args.limit)
+        _ask_ledger(root, lib, 'query', (args.sql or args.grep or args.topic or ''),
+                    {'count': len(rows)}, actor=args.actor or 'AI')
         if args.json:
             print(json.dumps(rows, ensure_ascii=False, indent=1))
         else:
@@ -697,6 +723,7 @@ def cmd_db(args):
     if sub == 'peek':
         r = dbmod.peek(args.pool, lib, fid=args.id, rel=args.source,
                        anchor=args.anchor, max_chars=args.max_chars)
+        _ask_ledger(root, lib, 'peek', (args.source or '') + str(args.id or ''), {}, actor=args.actor or 'AI')
         print(f'\n定位  {lib} · {r["file"]}  #{r["anchor"] or "—"}  [{r["mode"]}]  {r["chars"]} 字符')
         print('-' * 64)
         print(r['text'])
@@ -796,6 +823,7 @@ def cmd_db(args):
         if not args.q:
             args.q = '（环境事实清单：路径/IP/端口/部署）'
         r = dbmod.ask(args.pool, lib, args.q, limit=args.limit, actor=args.actor, env=args.env)
+        _ask_ledger(root, lib, 'ask', args.q, r, actor=args.actor or 'AI')
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=1))
             return 0
@@ -1198,19 +1226,127 @@ def _gate_manifest(root):
         return {'gated_libs': [], 'docs': [], 'probes': 3, 'expiry_hours': 4, 'max_attempts': 3}
 
 
-def _gate_norm(t):
+_FOLD = {'“': '"', '”': '"', '‘': "'", '’': "'", '「': '"', '」': '"', '『': '"', '』': '"',
+         '（': '(', '）': ')', '：': ':', '，': ',', '。': '.', '；': ';', '！': '!', '？': '?', '、': ','}
+
+
+def _gate_norm(t, ver=2):
+    """归一化答案/原行。ver=1 为 2026-12-31 之前的旧口径（老码沿用），ver=2 追加全半角与引号折叠。"""
     t = re.sub(r'[*`>]', '', t or '')
     t = re.sub(r'^[-\d.、\s]+', '', t.strip())
+    if (ver or 1) >= 2:
+        for k, v in _FOLD.items():
+            t = t.replace(k, v)
+        t = t.strip('"\'()')
     return re.sub(r'\s+', '', t)
 
 
-def _gate_hash(t):
+def _gate_hash(t, ver=2):
     import hashlib
-    return hashlib.sha256(_gate_norm(t).encode('utf-8')).hexdigest()
+    return hashlib.sha256(_gate_norm(t, ver).encode('utf-8')).hexdigest()
+
+
+def _probe_rows(path):
+    """从一份文档抽出可作探针的行（口径同旧版：≥25 字普通正文，跳过表格/引用/代码块）。"""
+    out = []
+    if not path.exists():
+        return out
+    section = '（开头）'
+    for ln in path.read_text(encoding='utf-8').splitlines():
+        t = ln.strip()
+        if t.startswith('#'):
+            section = t.lstrip('#').strip()
+            continue
+        mb = re.match(r'^\*\*([^*。"/]{2,12})\*\*[：:]', t)
+        if mb:
+            section = mb.group(1)
+        clean = _gate_norm(t)
+        if len(clean) >= 25 and not t.startswith(('|', '>', '```')) and '{' not in t:
+            out.append({'section': section, 'hash': _gate_hash(t), 'clean': clean})
+    return out
+
+
+def _uniqify(rows):
+    """给每行挑文内唯一前缀（10/16/24/36 自适应）；挑不到唯一的丢弃，避免答者无法定位。"""
+    keep = []
+    for r in rows:
+        for n in (10, 16, 24, 36):
+            pref = r['clean'][:n]
+            if sum(1 for x in rows if x['clean'].startswith(pref)) == 1:
+                rr = dict(r)
+                rr['prefix'] = pref
+                keep.append(rr)
+                break
+    return keep
+
+
+def _pick_one(rows, used=()):
+    import random
+    rows = [r for r in _uniqify(rows) if r['hash'] not in used]
+    if not rows:
+        return None
+    random.shuffle(rows)
+    return rows[0]
+
+
+def _gate_lib_sources(root, lib):
+    """本库坑槽：按 05-1 正文 > 00-6 > 00-4 优先级，收集所有有候选行的文档。"""
+    d = root / lib
+    out = []
+    for sub, pat, label in (('05_问题与踩坑', '05-*.md', '本库踩坑'),
+                            ('00_索引与导读', '00-6*.md', '本库自检'),
+                            ('00_索引与导读', '00-4*.md', '本库未决')):
+        base = d / sub
+        if not base.exists():
+            continue
+        for f in sorted(base.glob(pat)):
+            rows = _probe_rows(f)
+            if rows:
+                out.append((label, f, rows))
+    return out
+
+
+def _gate_env_source(root, lib):
+    """本库环境槽：README 环境行优先（本机工作目录/仓库/分支/运行地址/端口），其后 00-6 答案要点。"""
+    d = root / lib
+    readme = d / 'README.md'
+    if readme.exists():
+        rows = []
+        for ln in readme.read_text(encoding='utf-8').splitlines():
+            t = ln.strip()
+            if not t or t.startswith(('|', '>', '```', '#')):
+                continue
+            if re.search(r'(本机工作目录|仓库|分支|运行地址|端口|发布|版本)', t):
+                clean = _gate_norm(t)
+                if len(clean) >= 12:
+                    rows.append({'section': 'README 环境行', 'hash': _gate_hash(t), 'clean': clean})
+        if rows:
+            return ('README 环境行', readme, rows)
+    for f in sorted((d / '00_索引与导读').glob('00-6*.md')) if (d / '00_索引与导读').exists() else []:
+        rows = _probe_rows(f)
+        if rows:
+            return ('本库自检', f, rows)
+    return None
+
+
+def _show_probes(root, rec):
+    print('先读完必读外链：')
+    for d in (_gate_manifest(root).get('docs') or []):
+        print(f'  - {root / d["path"]}')
+    if rec.get('degraded'):
+        print(f'  ! 本槽缺源已降级：{"/".join(rec["degraded"])}（该库缺对应文档或文档无可抽行）')
+    print('探针（逐字抄出整行，标点照抄）：')
+    for i, pr in enumerate(rec.get('probes') or [], 1):
+        tag = pr.get('slot', '池根')
+        print(f'  {i}. 【{tag}】《{pr["doc"]}》「{pr["section"]}」一节中，以「{pr["prefix"]}」开头的那一行')
+    ans = ' '.join(f'--answer "第{i}题原句"' for i in range(1, len(rec.get('probes') or []) + 1))
+    print('读完后把答案交给 begin 校验配对（对上才登记会话并发结果码）：')
+    print(f'  python pool.py begin "{root}" --lib {rec["lib"]} --ai {rec["ai"]} --task "任务" --tier 小改 --gate {rec["code"]} {ans}')
+    print(f'  不确定答案可先预校验（不消耗次数）：python pool.py gate "{root}" --lib {rec["lib"]} --ai {rec["ai"]} --verify-code {rec["code"]} --answer "…" --answer "…" --answer "…"')
 
 
 def cmd_gate(args):
-    """发访问码：从必读外链随机抽探针，AI 读完文档答对探针，begin 校验后发结果码。"""
+    """发访问码：池根 1 + 本库坑 1 + 本库环境 1，随机抽行；支持复用/注销/预校验。"""
     import random, secrets
     root = Path(args.pool)
     man = _gate_manifest(root)
@@ -1218,78 +1354,122 @@ def cmd_gate(args):
     if not docs:
         print('门禁清单无必读文档（_AI助手信息/规范/门禁清单.json），无需门禁。')
         return 1
-    cands = []
+    gate_dir = root / '_AI助手信息' / '门禁'
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    ai = args.ai or 'AI'
+
+    if getattr(args, 'abandon', ''):
+        f = gate_dir / f'{args.abandon}.json'
+        if not f.exists():
+            print(f'✗ 访问码 {args.abandon} 不存在')
+            return 2
+        rec = json.loads(f.read_text(encoding='utf-8'))
+        rec.update({'used': True, 'abandoned': True,
+                    'abandoned_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                    'abandon_reason': (args.reason or '未填')})
+        f.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(f'✓ 已注销 {args.abandon}（原因：{rec["abandon_reason"]}），统计里记「领了未用-已注销」')
+        return 0
+
+    if getattr(args, 'verify_code', ''):
+        f = gate_dir / f'{args.verify_code}.json'
+        if not f.exists():
+            print(f'✗ 访问码 {args.verify_code} 不存在')
+            return 2
+        rec = json.loads(f.read_text(encoding='utf-8'))
+        ver = rec.get('norm', 1)
+        probes = rec.get('probes') or []
+        answers = args.answer or []
+        if len(answers) != len(probes):
+            print(f'✗ 预校验需要 {len(probes)} 个 --answer，你给了 {len(answers)} 个')
+            return 2
+        bad = [i + 1 for i, (a, pr) in enumerate(zip(answers, probes)) if _gate_hash(a, ver) != pr['hash']]
+        if bad:
+            print('✗ 预校验未过：第 ' + '、'.join(map(str, bad)) + ' 题与原句不一致（预校验不消耗次数，也不给答案）')
+            return 1
+        print('✓ 预校验通过（未消耗次数、未写盘），可以正式 begin')
+        return 0
+
+    if not getattr(args, 'new', False):
+        cands = []
+        for f in gate_dir.glob('G-*.json'):
+            try:
+                rec = json.loads(f.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            if (rec.get('lib') == args.lib and rec.get('ai') == ai and not rec.get('used')
+                    and not rec.get('abandoned') and not rec.get('attempts')
+                    and time.strftime('%Y-%m-%d %H:%M:%S') <= rec.get('expires_at', '')):
+                cands.append(rec)
+        if cands:
+            rec = max(cands, key=lambda r: r.get('issued_at', ''))
+            print(f'○ 复用未用访问码：{rec["code"]}（{rec["expires_at"]} 前有效，复用不延长过期；'
+                  f'要新码加 --new）')
+            _show_probes(root, rec)
+            return 0
+
+    docs_rows = []
     for d in docs:
         f = root / d['path']
         if not f.exists():
             print(f'必读文档缺失：{d["path"]}')
             return 1
-        section = '（开头）'
-        for ln in f.read_text(encoding='utf-8').splitlines():
-            t = ln.strip()
-            if t.startswith('#'):
-                section = t.lstrip('#').strip()
-                continue
-            mb = re.match(r'^\*\*([^*。"/]{2,12})\*\*[：:]', t)
-            if mb:
-                section = mb.group(1)
-            clean = _gate_norm(t)
-            if len(clean) >= 25 and not t.startswith(('|', '>', '```')) and '{' not in t:
-                cands.append({'doc': d['label'], 'path': d['path'], 'section': section,
-                              'prefix': clean[:10], 'hash': _gate_hash(t), '_clean': clean})
-    # 探针前缀必须在所属文档内唯一，否则答题者无法定位（命令手册里 python"<工具 开头行很多）
-    uniq = []
-    for c in cands:
-        same = [x for x in cands if x['path'] == c['path']]
-        for n in (10, 16, 24, 36):
-            pref = c['_clean'][:n]
-            if sum(1 for x in same if x['_clean'].startswith(pref)) == 1:
-                c['prefix'] = pref
-                uniq.append(c)
-                break
-    cands = uniq
-    for c in cands:
-        c.pop('_clean', None)
-    if len(cands) < 1:
+        rows = _probe_rows(f)
+        if rows:
+            docs_rows.append((d['label'], f, rows))
+    if not docs_rows:
         print('必读文档里抽不到探针行。')
         return 1
-    random.shuffle(cands)
-    probes, seen_sec = [], set()
-    for c in cands:
-        if c['section'] in seen_sec:
+
+    want = int(man.get('probes', 3))
+    slots, degraded, used_hashes = [], [], set()
+
+    def add(slot, label, f, row):
+        slots.append({'doc': label, 'path': str(f.relative_to(root)).replace('\\', '/'),
+                      'section': row['section'], 'prefix': row['prefix'],
+                      'hash': row['hash'], 'slot': slot})
+        used_hashes.add(row['hash'])
+
+    label, f, rows = random.choice(docs_rows)
+    r = _pick_one(rows)
+    if r:
+        add('池根', label, f, r)
+
+    for slot, cand in (('本库坑', (_gate_lib_sources(root, args.lib) or [None])[0]),
+                       ('本库环境', _gate_env_source(root, args.lib))):
+        if not cand:
+            degraded.append(slot)
             continue
-        probes.append(c); seen_sec.add(c['section'])
-        if len(probes) >= int(man.get('probes', 3)):
+        label, f, rows = cand
+        r = _pick_one(rows, used_hashes)
+        if r:
+            add(slot, label, f, r)
+        else:
+            degraded.append(slot)
+
+    while len(slots) < want:
+        label, f, rows = random.choice(docs_rows)
+        r = _pick_one(rows, used_hashes)
+        if not r:
             break
-    for c in cands:
-        if len(probes) >= int(man.get('probes', 3)):
-            break
-        if c not in probes:
-            probes.append(c)
-    gate_dir = root / '_AI助手信息' / '门禁'
-    gate_dir.mkdir(parents=True, exist_ok=True)
+        add('池根补齐', label, f, r)
+
     while True:
         code = 'G-' + secrets.token_hex(3).upper()
         if not (gate_dir / f'{code}.json').exists():
             break
     now = time.time()
-    rec = {'code': code, 'lib': args.lib, 'ai': args.ai or 'AI',
+    rec = {'code': code, 'lib': args.lib, 'ai': ai,
            'issued_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now)),
            'expires_at': time.strftime('%Y-%m-%d %H:%M:%S',
                                        time.localtime(now + float(man.get('expiry_hours', 4)) * 3600)),
-           'used': False, 'attempts': 0, 'result_code': '', 'probes': probes}
+           'used': False, 'attempts': 0, 'result_code': '', 'norm': 2,
+           'probes': slots, 'degraded': degraded}
     (gate_dir / f'{code}.json').write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(f'访问码：{code}（库 {args.lib}，执行 {rec["ai"]}，{rec["expires_at"]} 前有效，一次性）')
-    print('先读完必读外链：')
-    for d in docs:
-        print(f'  - {root / d["path"]}')
-    print('探针（逐字抄出整行，标点照抄）：')
-    for i, pr in enumerate(probes, 1):
-        print(f'  {i}. 《{pr["doc"]}》「{pr["section"]}」一节中，以「{pr["prefix"]}」开头的那一行')
-    ans = ' '.join(f'--answer "第{i}题原句"' for i in range(1, len(probes) + 1))
-    print('读完后把答案交给 begin 校验配对（对上才登记会话并发结果码）：')
-    print(f'  python pool.py begin "{root}" --lib {args.lib} --ai {rec["ai"]} --task "任务" --tier 小改 --gate {code} {ans}')
+    print(f'访问码：{code}（库 {args.lib}，执行 {ai}，{rec["expires_at"]} 前有效，一次性）')
+    _show_probes(root, rec)
     return 0
+
 
 
 def _gate_verify(root, lib, ai, code, answers):
@@ -1309,11 +1489,19 @@ def _gate_verify(root, lib, ai, code, answers):
     if rec.get('attempts', 0) >= int(man.get('max_attempts', 3)):
         return '', f'访问码 {code} 答错次数超限，已作废，重新领码'
     probes = rec.get('probes') or []
-    if len(answers or []) != len(probes) or any(
-            _gate_hash(a) != pr['hash'] for a, pr in zip(answers, probes)):
+    ver = rec.get('norm', 1)
+    answers = answers or []
+    bad = []
+    if len(answers) != len(probes):
+        bad = list(range(1, len(probes) + 1))
+    else:
+        bad = [i + 1 for i, (a, pr) in enumerate(zip(answers, probes)) if _gate_hash(a, ver) != pr['hash']]
+    if bad:
         rec['attempts'] = rec.get('attempts', 0) + 1
         f.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
-        return '', f'探针答案不对（第 {rec["attempts"]} 次失败，上限 {man.get("max_attempts", 3)}）：回去把必读外链读完再答'
+        where = '第 ' + '、'.join(map(str, bad)) + ' 题' if len(answers) == len(probes) else '题数不对'
+        return '', (f'探针答案不对（{where}与原句不一致；第 {rec["attempts"]} 次失败，上限 '
+                    f'{man.get("max_attempts", 3)}）：回去把必读外链读完再答')
     rec['used'] = True
     rec['result_code'] = 'R-' + secrets.token_hex(3).upper()
     rec['verified_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -1419,42 +1607,150 @@ def _gate_audit(root, lib, ai, reason, access_code='', result_code='', kind='配
         return ''
 
 
+def _ask_ledger(root, lib, kind, q, r, actor='AI'):
+    """查证记账（Bob 2026-12-31 同意）：每次 db ask/query/peek 落一行元数据到 _AI助手信息/查证/<日期>.jsonl。
+
+    只存元数据与问题哈希（不存原问题全文，避免把询问内容散进公共目录）；写盘失败只提示，不影响查询。
+    """
+    try:
+        d = root / '_AI助手信息' / '查证'
+        d.mkdir(parents=True, exist_ok=True)
+        day = time.strftime('%Y-%m-%d')
+        f = d / f'{day}.jsonl'
+        row = {
+            'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'lib': lib, 'ai': actor, 'kind': kind,
+            'q_hash': hashlib.sha1((q or '').encode('utf-8')).hexdigest()[:12],
+            'q_len': len(q or ''),
+            'layer': r.get('layer') or ('L0' if kind == 'ask' else ''),
+            'hits': len(r.get('answers') or []) if kind == 'ask' else (r.get('count') if isinstance(r.get('count'), int) else ''),
+            'terms': (r.get('terms') or [])[:8],
+            'nearest': [x.get('doc') for x in (r.get('nearest') or [])][:3],
+        }
+        with f.open('a', encoding='utf-8') as fp:
+            fp.write(json.dumps(row, ensure_ascii=False) + '\n')
+    except Exception as e:  # noqa: BLE001
+        print(f'  ! 查证记账写入失败：{e}')
+
+
+def _ask_stats(root, days=None):
+    """读查证账本，回报（总次数, L0 次数）。"""
+    d = root / '_AI助手信息' / '查证'
+    n = l0 = 0
+    cutoff = ''
+    if days:
+        cutoff = time.strftime('%Y-%m-%d', time.localtime(time.time() - days * 86400))
+    if not d.exists():
+        return 0, 0
+    for f in d.glob('*.jsonl'):
+        if cutoff and f.stem < cutoff:
+            continue
+        for ln in f.read_text(encoding='utf-8').splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            n += 1
+            if str(rec.get('layer', '')).startswith('L0'):
+                l0 += 1
+    return n, l0
+
+
 def cmd_gateaud(args):
-    """门禁审计汇总：按库/类型/原因码统计失败次数，找高频卡点（只读，不改任何文件）。"""
+    """门禁审计汇总：漏斗（领码→begin→finish）+ 同源率 + 按库/类型/原因码/执行者，只读。"""
     from collections import Counter
     root = Path(args.pool)
-    jl = root / '_AI助手信息' / '门禁' / '审计.jsonl'
-    if not jl.exists():
-        print('门禁审计为空（没有失败记录）。')
-        return 0
+    gdir = root / '_AI助手信息' / '门禁'
+    jl = gdir / '审计.jsonl'
     cutoff = ''
     if args.days:
         cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - args.days * 86400))
-    rows = []
-    for ln in jl.read_text(encoding='utf-8').splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+
+    codes = []
+    for f in sorted(gdir.glob('G-*.json')):
         try:
-            d = json.loads(ln)
+            rec = json.loads(f.read_text(encoding='utf-8'))
         except Exception:
             continue
-        if args.lib and d.get('lib') != args.lib:
+        if args.lib and rec.get('lib') != args.lib:
             continue
-        if cutoff and d.get('at', '') < cutoff:
+        if cutoff and rec.get('issued_at', '') < cutoff:
             continue
-        rows.append(d)
+        codes.append(rec)
+
+    rows = []
+    if jl.exists():
+        for ln in jl.read_text(encoding='utf-8').splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                d = json.loads(ln)
+            except Exception:
+                continue
+            if args.lib and d.get('lib') != args.lib:
+                continue
+            if cutoff and d.get('at', '') < cutoff:
+                continue
+            rows.append(d)
+
+    # 会话：判断「已用未 finish」
+    closed = set()
+    sdir = root / '_AI助手信息' / '会话'
+    if sdir.exists():
+        for f in sdir.glob('*.json'):
+            try:
+                s = json.loads(f.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            if s.get('status') == 'closed' and (s.get('gate') or {}).get('access_code'):
+                closed.add(s['gate']['access_code'])
+
+    used = [c for c in codes if c.get('used') and not c.get('abandoned')]
+    aband = [c for c in codes if c.get('abandoned')]
+    unused = [c for c in codes if not c.get('used') and not c.get('abandoned')]
+    expired = [c for c in unused if c.get('expires_at', '') < now]
+    pending = [c for c in unused if c.get('expires_at', '') >= now]
+    used_finished = [c for c in used if c['code'] in closed]
+    used_no_finish = [c for c in used if c['code'] not in closed]
+    same_doc = [c for c in codes if len({(p.get('doc') or '') for p in (c.get('probes') or [])}) == 1]
+
+    def rate(a, b):
+        return f'{a}/{b}（{(a / b * 100):.1f}%）' if b else f'{a}/0'
+
     print(f'\n门禁审计  池：{root}  范围：{args.lib or "全池"}  窗口：{"全部" if not args.days else str(args.days) + " 天"}')
-    if not rows:
-        print('  窗口内没有失败记录。')
+    print('  水位线：审计记账自 2026-12-31 13:22 起；此前的失败只打印不记账（无数据 ≠ 没失败）')
+    if not codes and not rows:
+        print('  窗口内没有领码记录，也没有失败记录。')
         return 0
-    print(f'  合计 {len(rows)} 次未通过')
+    print(f'\n  漏斗（分母＝同窗领出的访问码总数 {len(codes)}）')
+    print(f'    ├ 领码            {len(codes)}')
+    print(f'    ├ begin 未过      {len([r for r in rows if r.get("kind") == "begin 未过"])}')
+    print(f'    ├ 已用（发结果码） {len(used)}')
+    print(f'    │   ├ finish 配对✓ {len(used_finished)}')
+    print(f'    │   └ 已用未 finish {len(used_no_finish)}')
+    print(f'    ├ finish 配对未对上 {len([r for r in rows if r.get("kind") != "begin 未过"])}')
+    print(f'    ├ 领了未用        {rate(len(unused), len(codes))}'
+          f'（显式注销 {len(aband)}；推断过期未用 {len(expired)}；仍在有效期 {len(pending)}）')
+    print(f'    └ 探针同源率（3 题同一份文档） {rate(len(same_doc), len(codes))}')
+
     for title, key in (('按类型', 'kind'), ('按原因码', 'code'), ('按库', 'lib'), ('按执行者', 'ai')):
+        if not rows:
+            break
         cnt = Counter(r.get(key) or '-' for r in rows).most_common(args.top)
         print(f'  {title}：' + '，'.join(f'{k} {v}' for k, v in cnt))
-    print('  最近 3 条：')
-    for r in rows[-3:]:
-        print(f"    {r.get('at')} {r.get('lib')} {r.get('kind')}({r.get('code')}) {r.get('reason')[:40]}")
+    if aband:
+        why = Counter(c.get('abandon_reason') or '未填' for c in aband).most_common(args.top)
+        print('  注销原因（显式）：' + '，'.join(f'{k} {v}' for k, v in why))
+    if rows:
+        print('  最近 3 条失败：')
+        for r in rows[-3:]:
+            print(f"    {r.get('at')} {r.get('lib')} {r.get('kind')}({r.get('code')}) {r.get('reason')[:40]}")
+    print('  注：未用码分因中「过期未用」「同人重领」为推断口径，与显式注销分列，不混算。')
     return 0
 
 
@@ -1600,6 +1896,8 @@ def cmd_finish(args):
     print(f'  sync：新写 {len(r.get("ok") or [])} / 失败 {sync_fail}')
     print(f'  db check：{verdict}  硬断链：{len(bad_links)}  git：{commit}')
     print(f'  留痕：_AI助手信息/工作留痕/{today}.md  event#{ev["id"]}')
+    ask_n, ask_l0 = _ask_stats(root, days=None)
+    print(f'  查证：本次会话窗口内记账 累计 {ask_n} 次（L0 {ask_l0} 次，L0={ask_l0} 表示查了但库里没有）')
     print(f'  会话：{sess_note}')
     print(f'  结论：{"可报完成" if ok else "禁止报完成，先补正上列问题"}')
     print('────────────────────────────────────────')
@@ -1763,6 +2061,11 @@ def main():
     p.add_argument('pool')
     p.add_argument('--lib', required=True, help='本次工作的项目库名')
     p.add_argument('--ai', default='AI', help='执行者名称')
+    p.add_argument('--new', action='store_true', help='强制发新码（默认同库同人已有未用未过期码时复用）')
+    p.add_argument('--abandon', default='', help='注销一个访问码（任务取消/改判只读时用）')
+    p.add_argument('--reason', default='', help='配合 --abandon：注销原因（重复领码/放弃/改判只读）')
+    p.add_argument('--verify-code', default='', help='预校验：只比对答案、不消耗次数不写盘')
+    p.add_argument('--answer', action='append', default=[], help='配合 --verify-code：探针答案，按题序重复传')
     p.set_defaults(func=cmd_gate)
 
     p = sub.add_parser('gateaud', help='门禁审计汇总：按库/类型/原因码统计失败次数，找高频卡点（只读）', epilog='例子：gateaud <池> --days 30；--lib SOP 只看某库', formatter_class=argparse.RawDescriptionHelpFormatter)
