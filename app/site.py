@@ -14,9 +14,9 @@ from pathlib import Path
 from . import md2html
 from .check import annotate_pool, check_pool
 from .scan import extract_timeline, extract_todos, read_text, scan_pool
+from .paths import RES
 
-HERE = Path(__file__).resolve().parent
-WEB = HERE.parent / 'web'
+WEB = RES / 'web'
 
 
 def _js(path: Path, var: str, obj) -> None:
@@ -32,10 +32,11 @@ def export_site(root: str | Path, out: str | Path) -> dict:
     (out / 'data' / 'doc').mkdir(parents=True)
 
     shutil.copy2(WEB / 'index.html', out / 'index.html')
-    for f in ('app.js', 'style.css'):
+    for f in ('app.js', 'style.css', 'logo.svg'):
         shutil.copy2(WEB / f, out / 'static' / f)
 
-    pool = annotate_pool(scan_pool(root))
+    chk = check_pool(root)
+    pool = annotate_pool(scan_pool(root), chk)
     docs_index = []
     n = 0
     for lib in pool['libraries']:
@@ -70,7 +71,7 @@ def export_site(root: str | Path, out: str | Path) -> dict:
 
     _js(out / 'data' / 'pool.js', 'POOL', pool)
     _js(out / 'data' / 'index.js', 'INDEX', docs_index)
-    _js(out / 'data' / 'check.js', 'CHECK', check_pool(root))
+    _js(out / 'data' / 'check.js', 'CHECK', chk)
     _js(out / 'data' / 'timeline.js', 'TIMELINE', extract_timeline(root)[:200])
     _js(out / 'data' / 'todos.js', 'TODOS', extract_todos(root))
     _js(out / 'data' / 'meta.js', 'META', {
