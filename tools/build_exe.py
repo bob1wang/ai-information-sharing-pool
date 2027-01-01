@@ -23,6 +23,14 @@ DIST = HERE / 'dist'
 BUILD = Path(tempfile.gettempdir()) / 'pool_exe_build'
 ZIP_NAME = 'ai-info-pool-win64.zip'
 
+# GitHub Windows runner 默认 cp1252，打印中文提示会 UnicodeEncodeError
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        try:
+            _s.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def main() -> int:
     cmd = [
