@@ -900,6 +900,7 @@ def cmd_db(args):
         print(f'\n每库数据库核查  池：{root}')
         bad = 0
         verdicts = {}
+        problems = []
         for l in libs:
             r = dbmod.check_lib(args.pool, l, day=args.day or None)
             c = r['counts']
@@ -914,10 +915,21 @@ def cmd_db(args):
                 print('   D1–D9 全过，G 类无缺口')
             for cid, level, msg in r['items']:
                 print(f'   [{level}] {cid}  {msg}')
+                if level in ('不合格', '需补正'):
+                    hint = dbmod.fix_hint(cid, msg)
+                    if hint:
+                        print(f'        → 怎么修：{hint}')
+            if r['verdict'] != '合格':
+                problems.append(f'{l}（{r["verdict"]}：{", ".join(sorted({i[0] for i in r["items"] if i[1] != "提示"}))}）')
             bad += 1 if r['verdict'] == '不合格' else 0
             verdicts[r['verdict']] = verdicts.get(r['verdict'], 0) + 1
         print('\n汇总：' + ' ｜ '.join(f'{k} {v} 库' for k, v in verdicts.items())
               + f'（共 {len(libs)} 库）')
+        if problems:
+            print('待处置：' + '；'.join(problems))
+        sample_tip = dbmod.semantic_sample_hint(args.pool)
+        if sample_tip:
+            print(f'语义抽检提醒（不判失败）：{sample_tip}')
         print('判定口径：不合格 → 禁止报完成；需补正 → 24h 内补齐；合格 → 可报完成。')
         return 1 if bad else 0
 
@@ -1880,6 +1892,10 @@ def cmd_finish(args):
     print(f'  [5/7] db check {lib}：{verdict}')
     for cid, level, msg in chk['items']:
         print(f'        [{level}] {cid}  {msg}')
+        if level in ('不合格', '需补正'):
+            hint = dbmod.fix_hint(cid, msg)
+            if hint:
+                print(f'             → 怎么修：{hint}')
 
     # 5) 全池断链
     bad_links = [b for b in check_links(args.pool) if b['kind'] != 'soft']
