@@ -41,7 +41,7 @@ Windows 也可以双击 `启动.bat`。整个文件夹拷到任何盘、任何�
 
 | 命令 | 说明 |
 |---|---|
-| `serve <池> [--port 8765] [--no-browser]` | 本地服务（只绑 127.0.0.1）。同池已在跑时不再起第二个实例，直接开浏览器；端口被别的池占着则自动顺延 |
+| `serve <池> [--port 8765] [--no-browser]` | 本地服务（只绑 127.0.0.1）。同池已在跑时不再起第二个实例，直接开浏览器；端口被别的池占着则自动顺延。池目录没改动时刷新秒开（按目录指纹复用上次扫描，不再每次重扫） |
 | `check <池>` | 规范体检：骨架 / 必备索引 / 元信息头 / 溯源覆盖 / 偏差声明 / 空目录 |
 | `aientry <池> [--libs a,b] [--force]` | 按库生成 / 刷新 AI 入口 `00-7_AI接手提示词.md`，并挂到库 README；搬家后 `--force` 刷路径 |
 | `normalize <池> [--dry-run] [--no-backup]` | 不合规库 → 合规：改名归位、补 00-0~00-5、补目录占位、改写引用、补 README 元信息；自动整库备份 |
@@ -65,7 +65,7 @@ Windows 也可以双击 `启动.bat`。整个文件夹拷到任何盘、任何�
 ```
 ├── pool.py            # CLI 入口
 ├── app\               # scan / md2html / check / pack / search / server / site / aientry / normalize / db
-├── web\               # 前端（index.html / style.css / app.js），服务与静态站共用
+├── web\               # 前端（index.html / style.css / app.js / logo.svg），服务与静态站共用
 ├── templates\         # 通用匿名模板包（init 默认用它，任何人可用；含示例项目库）
 ├── data\              # 运行时生成：config.json、pool.db 索引缓存、backups\（不入库）
 ├── dist\              # site 导出的静态站（不入库）

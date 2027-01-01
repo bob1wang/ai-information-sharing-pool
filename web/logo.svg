@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- AI 信息共享池 · 标志：三个节点互联（共享）落在一池涟漪（池）上 -->
+  <defs>
+    <linearGradient id="pool-g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#06b6d4"/>
+      <stop offset=".52" stop-color="#4f5bff"/>
+      <stop offset="1" stop-color="#7c5cff"/>
+    </linearGradient>
+    <linearGradient id="pool-hl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".32"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#pool-g)"/>
+  <rect width="64" height="64" rx="16" fill="url(#pool-hl)"/>
+  <!-- 涟漪：两道由内向外的弧 -->
+  <path d="M13 45.5c5.6 4.6 12 6.9 19 6.9s13.4-2.3 19-6.9" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M20.5 52.3c3.4 2.2 7.3 3.3 11.5 3.3s8.1-1.1 11.5-3.3" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="3.4" stroke-linecap="round"/>
+  <!-- 共享网络：三角互联的三个节点 -->
+  <g fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-opacity=".9">
+    <path d="M32 16.5L19.5 29.5M32 16.5l12.5 13M19.5 29.5h25"/>
+  </g>
+  <circle cx="32" cy="16.5" r="4.6" fill="#fff"/>
+  <circle cx="19.5" cy="29.5" r="3.9" fill="#fff"/>
+  <circle cx="44.5" cy="29.5" r="3.9" fill="#fff"/>
+</svg>

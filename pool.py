@@ -550,8 +550,12 @@ def cmd_doctor(args):
     for label, p in (('模板包 templates', TPL), ('备用模板包 kit', KIT),
                      ('前端 web', RES / 'web'), ('前端文件 app.js', RES / 'web' / 'app.js')):
         good = p.exists()
-        print(f'{"✓" if good else "✗"} {label}  {p}')
-        ok &= good
+        optional = label.startswith('备用模板包')
+        mark = '✓' if good else ('!' if optional else '✗')
+        extra = '（可选，公开版无 kit）' if optional and not good else ''
+        print(f'{mark} {label}  {p}{extra}')
+        if not optional:
+            ok &= good
 
     try:
         DATA.mkdir(parents=True, exist_ok=True)
