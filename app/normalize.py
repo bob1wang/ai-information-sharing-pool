@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .check import check_library, STD_DIRS
 from .scan import read_text
+from .paths import DATA
 
 SKIP = {'.git', 'node_modules', '__pycache__', '_db'}
 STD = {d[:2]: d[3:] for d in STD_DIRS}          # {'01': '整体架构', ...}
@@ -484,7 +485,7 @@ def normalize_lib(root: Path, lib: Path, backup_dir: Path, dry=False, no_backup=
 
 def run(root: str | Path, libs=None, dry=False, backup_dir=None, no_backup=False) -> list[dict]:
     root = Path(root)
-    backup_dir = Path(backup_dir) if backup_dir else Path(__file__).resolve().parent.parent / 'data' / 'backups'
+    backup_dir = Path(backup_dir) if backup_dir else DATA / 'backups'
     targets = [d for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith(('_', '.')) and (d / 'README.md').exists()]
     if libs:
         targets = [t for t in targets if t.name in set(libs)]

@@ -14,9 +14,9 @@ from pathlib import Path
 from . import md2html
 from .check import annotate_pool, check_pool
 from .scan import extract_timeline, extract_todos, read_text, scan_pool
+from .paths import RES
 
-HERE = Path(__file__).resolve().parent
-WEB = HERE.parent / 'web'
+WEB = RES / 'web'
 
 
 def _js(path: Path, var: str, obj) -> None:

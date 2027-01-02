@@ -24,12 +24,11 @@ from .check import annotate_pool, check_pool
 from .pack import export_libs, import_package, inspect_package
 from .scan import extract_decisions, extract_timeline, extract_todos, read_text, scan_pool
 from .search import Searcher
+from .paths import DATA, FROZEN, HOME, RES
 
-HERE = Path(__file__).resolve().parent
-TOOL = HERE.parent
-WEB = TOOL / 'web'
-DATA = TOOL / 'data'
-POOL_PY = TOOL / 'pool.py'
+WEB = RES / 'web'
+TOOL = HOME
+POOL_PY = RES / 'pool.py'
 
 
 def load_cfg() -> dict:
@@ -160,10 +159,11 @@ def _py() -> str:
 
 
 def run_pool(*args, timeout=180):
-    """调用 pool.py 的某个子命令，返回 (ok, output)。"""
+    """调用 pool.py（打包后为 pool.exe 自身）的某个子命令，返回 (ok, output)。"""
     try:
-        r = subprocess.run([_py(), str(POOL_PY), *[str(a) for a in args]],
-                           cwd=str(TOOL), capture_output=True, timeout=timeout)
+        cmd = [sys.executable, *[str(a) for a in args]] if FROZEN else \
+              [sys.executable, str(POOL_PY), *[str(a) for a in args]]
+        r = subprocess.run(cmd, cwd=str(TOOL), capture_output=True, timeout=timeout)
         out = (r.stdout or b'').decode('utf-8', 'replace') + (r.stderr or b'').decode('utf-8', 'replace')
         return r.returncode == 0, out.strip()
     except Exception as e:  # noqa: BLE001
@@ -261,6 +261,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/doctor':
                 ok, out = run_pool('doctor', timeout=60)
                 return self._json({'ok': ok, 'output': out})
+            if path == '/api/archived':
+                from . import poolops
+                return self._json({'ok': True, 'libs': poolops.list_archived(self.ctx.root)})
             return self._err(404, 'not found')
         except Exception as e:  # noqa: BLE001
             return self._err(500, f'{type(e).__name__}: {e}')
@@ -281,6 +284,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/import':
                 return self._import(q.get('strategy', ['incoming'])[0],
                                     q.get('name', ['package.poolpkg'])[0])
+            if path == '/api/scan':
+                return self._scan()
+            if path == '/api/archive':
+                return self._archive(self._json_body())
             return self._err(404, 'not found')
         except Exception as e:  # noqa: BLE001
             return self._err(500, f'{type(e).__name__}: {e}')
@@ -458,6 +465,26 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({'ok': True, 'name': name, 'output': out,
                            'path': str(self.ctx.root / name)})
 
+    def _scan(self):
+        from . import poolops
+        r = poolops.scan_register(self.ctx.root, apply=True)
+        if r['registered']:
+            self.ctx.invalidate()
+        return self._json({'ok': True, 'found': r['found'], 'registered': r['registered']})
+
+    def _archive(self, body: dict):
+        from . import poolops
+        action = (body.get('action') or 'archive').strip()
+        name = (body.get('name') or '').strip()
+        if action == 'restore':
+            r = poolops.restore_lib(self.ctx.root, name)
+        else:
+            r = poolops.archive_lib(self.ctx.root, name)
+        if not r.get('ok'):
+            return self._json({'ok': False, 'error': r.get('error', '')}, 400)
+        self.ctx.invalidate()
+        return self._json(r)
+
     def _import(self, strategy, filename):
         if strategy not in ('incoming', 'skip', 'versioned'):
             strategy = 'incoming'
@@ -521,6 +548,13 @@ def serve(root: str, port: int = 8765, open_browser: bool = True):
         port = alt
 
     Handler.ctx = Context(root)
+    try:
+        from . import poolops
+        auto = poolops.scan_register(root, apply=True)
+        if auto['registered']:
+            print(f'[扫描] 自动纳入 {len(auto["registered"])} 个新库：{"、".join(auto["registered"])}')
+    except Exception as e:  # noqa: BLE001
+        print(f'[扫描] 自动扫描跳过：{e}')
     stats = Handler.ctx.searcher.build()
     print(f'[索引] {stats}')
     try:

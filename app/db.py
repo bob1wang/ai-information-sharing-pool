@@ -1521,6 +1521,61 @@ def _is_generated(f: Path) -> bool:
     return 'generated-by: pool.py' in t
 
 
+# 检查项 → 可执行修法（P17：报出来的数要能直接行动；只给命令口径，不替人裁决）
+CHECK_FIX = {
+    'D1': '出处文件不存在：核对 --from 路径与文件是否移位，修正后重跑 db add / db sync',
+    'D2': '已推翻条目缺/superseded_by 无效：先 db add 新结论，再 db supersede --old <旧id> --new <新id> --note "原因"',
+    'D6': '必填字段为空（metric 缺 method 等）：补齐字段后重新 db add 或 db sync',
+    'D7': '疑似含凭证：立刻移除凭证文字、改占位符，不得写进库或 MD',
+    'D8': '逐字命中失败：先在 MD 原文写好该句，再 db add 抄同一句（禁改 MD 凑答案）',
+    'D9': 'claim_type 非法：只填 事实/预测/判断/自拟 四型之一',
+    'G-01': '当天改了文件却没留痕：补 log "<池>" "标题" "做了什么" --lib <库>，或走 finish 自动落留痕',
+    'G-02': '留痕提到本库但 event 0 行：补写当日 event（finish 会写；单独补记用 db add --table event）',
+    'G-03': '正文有「更正于」却无已推翻 fact：先 db add 新结论，再 db supersede --old <旧id> --new <新id>',
+    'G-04': '08 篇有实测数字但 metric 0 行：用 <!-- metric ... --> 标记块写进 08 篇，再 db sync',
+    'G-05': 'A 类开放项超 30 天且 30 天 0 event：在 00-4 说明卡点或推进一条 event',
+    'G-06': '11 台账有成果行但 artifact 0 行：补 artifact 条目或 db sync',
+    'G-07': '_db 缺失或空转：跑 db init "<池>" --lib <库>，再 db sync 投影已有标记块',
+    'G-08': 'fact.statement 在 MD 找不到逐字命中：回原文核对并修 statement，禁改 MD 凑答案',
+    'G-09': '重复结论：用 db supersede 合并或保留一条、标明另一条来源',
+    'G-10': '留痕有豁免申请但 00-4 无 E 行：在 00-4 补 E 类行或撤回豁免申请',
+    'G-11': 'schema_version 漂移：跑 db index "<池>" --lib <库> 更新库元数据',
+    'G-12': '当天文件变更但 event 为 0（空转）：补 event 或走 finish 收口',
+    'G-13': '疑似矛盾未登记：人工回原文裁决——真矛盾用 db add --table contradiction 登记，非矛盾在复核记录里写明',
+    'G-14': '预测过期或 evidence_count ≠ quotes 条数：核实预测是否兑现并 db supersede，或补齐 quotes 证据',
+    'G-15': '自拟(T3)被写成事实：把 claim_type 改为 自拟 或补 T1 原文证据后重投影',
+    'G-16': 'MD 标记块未投影：跑 db sync "<池>" --lib <库>',
+}
+
+
+def fix_hint(cid: str, msg: str = '') -> str:
+    """给检查项附一条可直接照做的修法；未知编号返回空串。"""
+    return CHECK_FIX.get(cid, '')
+
+
+def semantic_sample_hint(pool, days: int = 7) -> str:
+    """语义抽检提醒（不判失败、不设闸）：距上次抽检超过 days 天就提示。"""
+    import datetime as _dt
+    d = Path(pool).resolve() / '_AI助手信息' / '抽检'
+    dates = []
+    if d.is_dir():
+        for f in d.glob('*_抽检单.md'):
+            m = re.match(r'(\d{4}-\d{2}-\d{2})', f.name)
+            if m:
+                dates.append(m.group(1))
+    today = _dt.date.today()
+    if dates:
+        last = max(dates)
+        try:
+            gap = (today - _dt.date.fromisoformat(last)).days
+        except ValueError:
+            gap = 0
+        if gap <= days:
+            return ''
+        return f'上次语义抽检 {last}（距今 {gap} 天，规范建议每周一次）→ 跑 `pool sample "<池>" --n 5` 做人工语义复核'
+    return f'尚无语义抽检记录（规范建议每周一次）→ 跑 `pool sample "<池>" --n 5` 做人工语义复核'
+
+
 def check_lib(pool, lib: str, day: str | None = None) -> dict:
     p = lib_path(pool, lib)
     dbp = p / '_db' / f'{lib}.db'

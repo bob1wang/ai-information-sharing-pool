@@ -257,12 +257,15 @@ function renderChrome() {
         ? `<span class="lib-db" title="库内可检索条目：fact ${fmtN(l.db.fact)} / metric ${fmtN(l.db.metric)}">${fmtN(l.db.fact)}</span>`
         : (l.doc_count >= 5 ? `<span class="lib-db warn" title="有文档但还没投影：提问会退到 MD 兜底">空</span>` : '')}
       <span class="n tnum">${l.doc_count}</span>
+      ${S.static ? '' : `<button class="lib-arch" data-arch="${esc(l.name)}" title="归档此库（移入 _归档，可恢复）">归档</button>`}
     </div>`).join('') || '<div class="faint" style="padding:10px;font-size:12px">还没有项目库</div>';
   $$('.lib-row').forEach(r => r.onclick = () => { location.hash = '#/lib/' + encodeURIComponent(r.dataset.lib); });
+  $$('.lib-arch').forEach(b => b.onclick = (e) => { e.stopPropagation(); archiveLib(b.dataset.arch); });
 
   const acts = S.static
     ? `<span class="badge-ro">只读快照</span>`
-    : `<button class="btn" id="actImport"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>导入</button>
+    : `<button class="btn" id="actScan" title="扫描池内未登记的信息库并纳入"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>扫描新库</button>
+       <button class="btn" id="actImport"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>导入</button>
        <button class="btn" id="actExport"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15V3m0 0L8 7m4-4l4 4"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>导出</button>
        <button class="btn primary" id="actNew"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>新建项目</button>`;
   $('#actions').innerHTML = acts;
@@ -270,6 +273,7 @@ function renderChrome() {
     $('#actNew').onclick = () => newLibModal();
     $('#actExport').onclick = () => exportDrawer();
     $('#actImport').onclick = () => importModal();
+    $('#actScan').onclick = () => scanLibs();
   }
 }
 
@@ -972,6 +976,32 @@ function newLibModal() {
       $('#nlName', m).onkeydown = e => { if (e.key === 'Enter') go(); };
       setTimeout(() => $('#nlName', m)?.focus(), 60);
     } });
+}
+
+/* ---------------- 扫描新库 / 归档 ---------------- */
+async function scanLibs() {
+  const btn = $('#actScan'); if (btn) { btn.disabled = true; }
+  try {
+    const r = await api('api/scan', { method: 'POST' });
+    if (r.registered && r.registered.length) {
+      toast('已纳入 ' + r.registered.length + ' 个新库：' + r.registered.join('、'), 'ok');
+      await fetchPool(); S.timeline = S.todos = null; renderChrome();
+    } else {
+      toast('没有发现未登记的信息库', 'ok');
+    }
+  } catch (e) { toast('扫描失败：' + e.message, 'err'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function archiveLib(name) {
+  if (!confirm('归档「' + name + '」？\n它会被移入 _归档/，从活跃清单移除；文件全部保留，可随时恢复。')) return;
+  try {
+    const r = await api('api/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'archive', name }) });
+    if (!r.ok) return toast('归档失败：' + (r.error || ''), 'err');
+    toast('已归档：' + name + ' → ' + r.to, 'ok');
+    await fetchPool(); S.timeline = S.todos = null; renderChrome();
+    if (location.hash.indexOf(encodeURIComponent(name)) >= 0) location.hash = '#/overview';
+  } catch (e) { toast('归档失败：' + e.message, 'err'); }
 }
 
 /* ---------------- 一键建池向导 ---------------- */

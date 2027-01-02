@@ -55,14 +55,22 @@ if sys.stdout is None or sys.stderr is None:
     if sys.stderr is None:
         sys.stderr = _log
 
+# 打包成 exe 后 Windows 控制台默认 GBK，打印 ✓ / ✗ 会 UnicodeEncodeError；统一 UTF-8 兜底
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        try:
+            _s.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:  # noqa: BLE001
+            pass
+
 from app.check import check_pool, check_links   # noqa: E402
 from app.pack import export_libs, import_package, inspect_package  # noqa: E402
 from app.scan import scan_pool            # noqa: E402
-from app import aientry, normalize, db as dbmod  # noqa: E402
+from app import aientry, normalize, db as dbmod, poolops  # noqa: E402
+from app.paths import DATA, FROZEN, HOME, RES  # noqa: E402
 
-KIT = HERE / 'kit'
-TPL = HERE / 'templates'
-DATA = HERE / 'data'
+KIT = RES / 'kit'
+TPL = RES / 'templates'
 STD_SECS = [
     ('00', '索引与导读'), ('01', '整体架构'), ('02', '模块关系'), ('03', '实施过程'),
     ('04', '关键决策'), ('05', '问题与踩坑'), ('06', '解决方案'), ('07', '优化调整'),
@@ -527,7 +535,7 @@ def cmd_doctor(args):
     print('\n=== 环境自检 ===')
     v = sys.version_info
     good = v >= (3, 10)
-    print(f'{"✓" if good else "✗"} Python {v.major}.{v.minor}.{v.micro}（需 ≥3.10）  {sys.executable}')
+    print(f'{"✓" if good else "✗"} {"冻结版内置" if FROZEN else ""}Python {v.major}.{v.minor}.{v.micro}（需 ≥3.10）  {sys.executable}')
     ok &= good
 
     try:
@@ -540,10 +548,14 @@ def cmd_doctor(args):
         ok = False
 
     for label, p in (('模板包 templates', TPL), ('备用模板包 kit', KIT),
-                     ('前端 web', HERE / 'web'), ('前端文件 app.js', HERE / 'web' / 'app.js')):
+                     ('前端 web', RES / 'web'), ('前端文件 app.js', RES / 'web' / 'app.js')):
         good = p.exists()
-        print(f'{"✓" if good else "✗"} {label}  {p}')
-        ok &= good
+        optional = label.startswith('备用模板包')
+        mark = '✓' if good else ('!' if optional else '✗')
+        extra = '（可选，公开版无 kit）' if optional and not good else ''
+        print(f'{mark} {label}  {p}{extra}')
+        if not optional:
+            ok &= good
 
     try:
         DATA.mkdir(parents=True, exist_ok=True)
@@ -571,9 +583,24 @@ def cmd_doctor(args):
     return 0 if ok else 1
 
 
+def cmd_config(args):
+    """读 data/config.json 的单项值（给 启动.bat 在有无 Python 时都能读配置）。"""
+    p = DATA / 'config.json'
+    cfg = {}
+    if p.exists():
+        try:
+            cfg = json.loads(p.read_text(encoding='utf-8'))
+        except Exception:  # noqa: BLE001
+            pass
+    default = 8765 if args.key == 'port' else ''
+    print(cfg.get(args.key, default))
+    return 0
+
+
 def cmd_kit(args):
     src = Path(args.pool)
-    KIT.mkdir(exist_ok=True)
+    kit_out = (HOME / 'kit') if FROZEN else KIT
+    kit_out.mkdir(exist_ok=True)
     items = ['README.md', '信息共享池规则.md', '通用建库提示词模板.md', '通用AI接手提示词模板.md', '_AI助手信息']
     n = 0
     for it in items:
@@ -581,7 +608,7 @@ def cmd_kit(args):
         if not p.exists():
             print(f'  跳过（不存在）：{it}')
             continue
-        dst = KIT / it
+        dst = kit_out / it
         if p.is_dir():
             # 运行时与个人数据不进模板包：会话/门禁/抽检/巡检/归档/pool.json/带日期留痕
             def _ignore(dirpath, names):
@@ -591,10 +618,10 @@ def cmd_kit(args):
         else:
             shutil.copy2(p, dst)
         n += 1
-    (KIT / 'kit.json').write_text(json.dumps(
+    (kit_out / 'kit.json').write_text(json.dumps(
         {'snapshotAt': __import__('time').strftime('%Y-%m-%d %H:%M:%S'), 'from': str(src), 'items': n},
         ensure_ascii=False, indent=1), encoding='utf-8')
-    print(f'模板包已更新：{KIT}（{n} 项）')
+    print(f'模板包已更新：{kit_out}（{n} 项）')
     return 0
 
 
@@ -873,6 +900,7 @@ def cmd_db(args):
         print(f'\n每库数据库核查  池：{root}')
         bad = 0
         verdicts = {}
+        problems = []
         for l in libs:
             r = dbmod.check_lib(args.pool, l, day=args.day or None)
             c = r['counts']
@@ -887,10 +915,21 @@ def cmd_db(args):
                 print('   D1–D9 全过，G 类无缺口')
             for cid, level, msg in r['items']:
                 print(f'   [{level}] {cid}  {msg}')
+                if level in ('不合格', '需补正'):
+                    hint = dbmod.fix_hint(cid, msg)
+                    if hint:
+                        print(f'        → 怎么修：{hint}')
+            if r['verdict'] != '合格':
+                problems.append(f'{l}（{r["verdict"]}：{", ".join(sorted({i[0] for i in r["items"] if i[1] != "提示"}))}）')
             bad += 1 if r['verdict'] == '不合格' else 0
             verdicts[r['verdict']] = verdicts.get(r['verdict'], 0) + 1
         print('\n汇总：' + ' ｜ '.join(f'{k} {v} 库' for k, v in verdicts.items())
               + f'（共 {len(libs)} 库）')
+        if problems:
+            print('待处置：' + '；'.join(problems))
+        sample_tip = dbmod.semantic_sample_hint(args.pool)
+        if sample_tip:
+            print(f'语义抽检提醒（不判失败）：{sample_tip}')
         print('判定口径：不合格 → 禁止报完成；需补正 → 24h 内补齐；合格 → 可报完成。')
         return 1 if bad else 0
 
@@ -1211,6 +1250,45 @@ def cmd_stats(args):
         print('README 自动统计已刷新' if ok else '✗ 根 README 不存在')
         return 0 if ok else 2
     print(_stats_block(root))
+    return 0
+
+
+def cmd_scan(args):
+    """自动扫描池内未登记的信息库并纳入。"""
+    r = poolops.scan_register(args.pool, apply=not args.dry_run)
+    found = r['found']
+    if not found:
+        print(f'池内扫描：未发现未登记的信息库（池：{args.pool}）')
+        return 0
+    if args.dry_run:
+        print(f'池内扫描（dry-run，未登记）：{"、".join(found)}')
+        return 0
+    print(f'池内扫描：新纳入 {len(r["registered"])} 个库：{"、".join(r["registered"])}')
+    print('  已登记门禁、初始化 _db、生成 00-7，并在根 README「库登记（自动）」段与当日留痕各记一行。')
+    return 0
+
+
+def cmd_archive(args):
+    """归档 / 恢复 / 列出项目库。"""
+    if args.list:
+        names = poolops.list_archived(args.pool)
+        print(f'已归档（_归档/）：{"、".join(names) if names else "（空）"}')
+        return 0
+    if args.restore:
+        r = poolops.restore_lib(args.pool, args.restore)
+        if not r['ok']:
+            print('✗ ' + r['error'])
+            return 1
+        print(f'✓ 已恢复：{r["name"]}（回到池根，已重新登记门禁）')
+        return 0
+    if not args.lib:
+        print('✗ 需要 --lib <库名>（或 --list / --restore <库名>）')
+        return 2
+    r = poolops.archive_lib(args.pool, args.lib)
+    if not r['ok']:
+        print('✗ ' + r['error'])
+        return 1
+    print(f'✓ 已归档：{r["from"]} → {r["to"]}（已从门禁清单移除；pool archive --restore "{r["from"]}" 可恢复）')
     return 0
 
 
@@ -1853,6 +1931,10 @@ def cmd_finish(args):
     print(f'  [5/7] db check {lib}：{verdict}')
     for cid, level, msg in chk['items']:
         print(f'        [{level}] {cid}  {msg}')
+        if level in ('不合格', '需补正'):
+            hint = dbmod.fix_hint(cid, msg)
+            if hint:
+                print(f'             → 怎么修：{hint}')
 
     # 5) 全池断链
     bad_links = [b for b in check_links(args.pool) if b['kind'] != 'soft']
@@ -1961,6 +2043,10 @@ def main():
 
     p = sub.add_parser('doctor', help='环境自检（Python/FTS5/模板/写权限/库路径）')
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser('config', help='读 data/config.json 单项值（--key pool|port）')
+    p.add_argument('--key', default='pool', choices=['pool', 'port'])
+    p.set_defaults(func=cmd_config)
 
     p = sub.add_parser('kit-snapshot', help='把当前池机制区固化为模板包')
     p.add_argument('pool')
@@ -2112,6 +2198,22 @@ def main():
     p.add_argument('pool')
     p.add_argument('--write', action='store_true', help='写入根 README 自动统计块')
     p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser('scan', help='自动扫描池内未登记的信息库并纳入（门禁 + _db + 00-7）',
+                       epilog='例子：scan "<池>"            扫描并登记\n      scan "<池>" --dry-run  只列出不登记',
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('pool')
+    p.add_argument('--dry-run', action='store_true', help='只列出未登记的库，不登记')
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser('archive', help='归档项目库：移入 _归档/ 并从活跃清单移除（文件保留，可 restore）',
+                       epilog='例子：archive "<池>" --lib 某库     归档\n      archive "<池>" --list         列出已归档\n      archive "<池>" --restore 某库 恢复',
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('pool')
+    p.add_argument('--lib', default='', help='要归档的库名')
+    p.add_argument('--list', action='store_true', help='列出 _归档 下的库')
+    p.add_argument('--restore', default='', help='从 _归档 恢复指定库')
+    p.set_defaults(func=cmd_archive)
 
     args = ap.parse_args()
     sys.exit(args.func(args))

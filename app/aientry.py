@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 from pathlib import Path
+
+from .paths import FROZEN
 
 SKIP = {'.git', 'node_modules', '__pycache__', '_db', 'old'}
 MARK = '<!-- generated-by: pool.py aientry -->'
@@ -213,7 +216,12 @@ def _gate_info(root: Path, lib_name: str) -> dict | None:
 
 def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order: list[str] | None = None) -> str:
     today = time.strftime('%Y-%m-%d')
-    tool = Path(__file__).resolve().parent.parent / 'pool.py'   # 本机工具绝对路径，命令可直接复制运行
+    if FROZEN:
+        tool = Path(sys.executable).resolve()
+        py_cmd = f'"{tool}"'
+    else:
+        tool = Path(__file__).resolve().parent.parent / 'pool.py'
+        py_cmd = f'python "{tool}"'
     order = order or _order(lib)
     order_s = '\n'.join(f'  {i + 1}. {x}' for i, x in enumerate(order))
     core_s, core_ver = _core_rules(root, tool, lib.name)
@@ -222,7 +230,7 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
         docs_s = '、'.join(f"{root / d['path']}（{d['label']}）" for d in gate.get('docs') or [])
         core_s = f'''本库启用**门禁**：规则细则一律不在本文件内嵌，全在必读外链里；不读就过不了开工门禁。
 必读：{docs_s}
-四步：① `python "{tool}" gate "{root}" --lib {lib.name} --ai <名>` 领一次性访问码＋随机探针 → ② 读外链、按探针逐字抄原句 → ③ `begin "{root}" --lib {lib.name} --task "<任务>" --tier 小改|大改 --gate <码> --answer ×3` 通过才登记会话、发结果码 → ④ 干活后 `finish "{root}" --lib {lib.name} --title "<标题>" --summary "<分级+一句话>" --ai <名>` 再验配对，对不上判禁止报完成。
+四步：① `{py_cmd} gate "{root}" --lib {lib.name} --ai <名>` 领一次性访问码＋随机探针 → ② 读外链、按探针逐字抄原句 → ③ `begin "{root}" --lib {lib.name} --task "<任务>" --tier 小改|大改 --gate <码> --answer ×3` 通过才登记会话、发结果码 → ④ 干活后 `finish "{root}" --lib {lib.name} --title "<标题>" --summary "<分级+一句话>" --ai <名>` 再验配对，对不上判禁止报完成。
 访问码一次性、绑定库与执行者、4 小时过期、错 3 次作废；不许转给别的 AI 复用。'''
     notes = _dedupe_notes(notes)
     if len(notes) > 8:
@@ -230,7 +238,7 @@ def build_prompt(root: Path, lib: Path, notes: list[str], desc: str = '', order:
     notes_s = '\n'.join(x if x.lstrip().startswith(('-', '*')) else f'- {x}' for x in notes) or '- （暂无）'
     return f'''你是「{lib.name}」的 AI：接手推进本项目，同时**维护这个资料库本身**；只在本库活动。
 
-【开工·不做则本次回答作废】先跑 `python "{tool}" db brief "{root}" --lib "{lib.name}"`，再回执五项：
+【开工·不做则本次回答作废】先跑 `{py_cmd} db brief "{root}" --lib "{lib.name}"`，再回执五项：
 1. 「体量」行**原样贴出**（不许手写）；2. 已读文件各一行关键出处（文件#节号＋原句要点，只列文件名不算读过）；
 3. 00-6 环境三问（每题写 fact 编号＋出处；写不出编号＝没查库、判不过；本库无 00-6 写「无测试」）；4. 工作计划一句；5. 未知项（无则写「无」）。
 
